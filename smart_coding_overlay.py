@@ -3900,6 +3900,7 @@ class SmartCodingOverlay(ctk.CTkToplevel):
         self._enforcing_geometry = False
         self.analysis_state = "Ready"
         self.has_capture_consent = False
+        self._pending_hotkey_mode: str | None = None
         self.wda_excluded = False
         self.consecutive_errors = 0
 
@@ -4480,7 +4481,7 @@ class SmartCodingOverlay(ctk.CTkToplevel):
         footer.pack_propagate(False)
 
         self.lbl_status = ctk.CTkLabel(
-            footer, text="Ready — Alt+1 Analyze • Alt+2 Hide • Alt+3 Lock • Alt+4 Ghost",
+            footer, text="Ready — Alt+7 Analyze Code • Alt+8 Analyze MCQs • Alt+4 Ghost",
             font=("Consolas", 9, "bold"), text_color=ACCENT_GREEN, anchor="w"
         )
         self.lbl_status.pack(side="left", fill="x", expand=True, padx=8)
@@ -5341,10 +5342,44 @@ class SmartCodingOverlay(ctk.CTkToplevel):
             return
         self.trigger_manual_analysis()
 
-    def switch_to_code_editor(self):
-        """Alt+7: switch cleanly from MCQs (or any tab/hidden state) back to the Code editor tab."""
+    def _authorize_shortcut_capture(self):
+        """Authorize screen capture directly when user explicitly triggers Alt+7 or Alt+8."""
+        if not self.has_capture_consent:
+            self.has_capture_consent = True
+            self._refresh_privacy_badge()
+
+    def _dispatch_pending_hotkey(self):
+        pending = getattr(self, "_pending_hotkey_mode", None)
+        self._pending_hotkey_mode = None
         if self._destroyed:
             return
+        if pending == "mcq":
+            self._schedule_after(40, self.trigger_mcq_analysis)
+        elif pending == "code":
+            self._schedule_after(40, self.switch_to_code_editor)
+
+    def _run_alt7_code_analysis(self):
+        if self._destroyed or self._analysis_in_flight or self.engine.is_analyzing:
+            return
+        if self.active_tab_var.get() != "Code":
+            return
+        self._cancel_event.clear()
+        self._show_scanning_feedback()
+        self._run_capture_cycle(force_extract=True, force_regenerate=False)
+
+    def switch_to_code_editor(self):
+        """Alt+7: immediately share screen, switch to Code editor tab, and analyze coding problem without prompting."""
+        if self._destroyed:
+            return
+        comp = self.compliance_guard.is_authorized_practice_environment(
+            target_window_title=self.selected_window_title,
+            exclude_hwnds=self._own_hwnds(),
+        )
+        if not comp.allowed or self._is_system_locked():
+            block = comp if not comp.allowed else ComplianceStatus(False, "System lock is active", "System Lock")
+            self._handle_compliance_block(block)
+            return
+
         if not self.is_overlay_visible:
             self.show_overlay()
         if self.is_minimized:
@@ -5364,10 +5399,20 @@ class SmartCodingOverlay(ctk.CTkToplevel):
                 code_box.focus_set()
             except Exception:
                 pass
-        self._set_status("Switched to Code editor (Alt+7)", ACCENT_GREEN)
+
+        self._authorize_shortcut_capture()
+
+        if self._analysis_in_flight or self.engine.is_analyzing:
+            self._pending_hotkey_mode = "code"
+            self._cancel_event.set()
+            self._set_status("Switched to Code editor (Alt+7) — queued screen analysis...", ACCENT_CYAN)
+            return
+
+        self._set_status("Switched to Code editor (Alt+7) — analyzing screen...", ACCENT_GREEN)
+        self._schedule_after(150, self._run_alt7_code_analysis)
 
     def trigger_mcq_analysis(self):
-        """Alt+8 / MCQ button: open MCQs tab, analyze screen MCQ question(s), and display Correct Option + Option Name."""
+        """Alt+8 / MCQ button: immediately share screen, open MCQs tab, and solve MCQ without prompting."""
         if self._destroyed:
             return
         comp = self.compliance_guard.is_authorized_practice_environment(
@@ -5390,18 +5435,18 @@ class SmartCodingOverlay(ctk.CTkToplevel):
 
         self.tab_switcher.set("MCQs")
         self._on_tab_changed("MCQs")
+        self._authorize_shortcut_capture()
 
         if self._analysis_in_flight or self.engine.is_analyzing:
-            self._set_status("Analysis already in progress — please wait", ACCENT_WARN)
+            self._pending_hotkey_mode = "mcq"
+            self._cancel_event.set()
+            self._set_status("Queued MCQ screen analysis (Alt+8)...", ACCENT_WARN)
             return
 
-        def _go_mcq():
-            self._cancel_event.clear()
-            self._set_analysis_state("Analyzing", "Capturing screen & analyzing MCQ options...", ACCENT_WARN)
-            self._set_box_text("MCQs", "🔍 Capturing screen & analyzing MCQ question + options...\n")
-            self._schedule_after(150, self._run_mcq_capture_cycle)
-
-        self._ensure_capture_consent(_go_mcq)
+        self._cancel_event.clear()
+        self._set_analysis_state("Analyzing", "Capturing screen & analyzing MCQ options...", ACCENT_WARN)
+        self._set_box_text("MCQs", "🔍 Capturing screen & analyzing MCQ question + options...\n")
+        self._schedule_after(150, self._run_mcq_capture_cycle)
 
     def _run_mcq_capture_cycle(self):
         with self._analysis_lock:
@@ -5427,6 +5472,7 @@ class SmartCodingOverlay(ctk.CTkToplevel):
                     self._apply_mcq_result(res)
                     self._refresh_quota_badge()
                     self.reset_countdown()
+                    self._dispatch_pending_hotkey()
 
                 self._ui_call(_finish)
             except InterruptedError:
@@ -5652,18 +5698,21 @@ class SmartCodingOverlay(ctk.CTkToplevel):
         self._analysis_in_flight = False
         self._refresh_quota_badge()
         self.reset_countdown()
+        self._dispatch_pending_hotkey()
 
     def _finalize_outcome_ui(self, outcome: AnalysisOutcome):
         self._analysis_in_flight = False
         self._apply_outcome(outcome)
         self._refresh_quota_badge()
         self.reset_countdown()
+        self._dispatch_pending_hotkey()
 
     def _finalize_error_ui(self, err_msg: str):
         self._analysis_in_flight = False
         self._refresh_quota_badge()
         self._handle_analysis_error(err_msg)
         self.reset_countdown()
+        self._dispatch_pending_hotkey()
 
     def _run_capture_cycle(self, force_extract: bool, force_regenerate: bool):
         with self._analysis_lock:

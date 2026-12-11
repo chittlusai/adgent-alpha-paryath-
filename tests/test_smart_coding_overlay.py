@@ -1676,7 +1676,7 @@ class TestOverlayWidgetLifecycle(unittest.TestCase):
                 self.assertEqual(cleared.get("api_key", ""), "")
 
     def test_selective_roll_unblock_smart_interviews_and_group_broadcast(self):
-        self.assertEqual(vision_agent.APP_VERSION, "v4.4")
+        self.assertEqual(vision_agent.APP_VERSION, "v4.5")
         for target_roll in ("26B11DS529", "26B11DS204", "26B11DS507"):
             self.assertIn(target_roll, vision_agent.ONLY_US_WHITELIST)
 
@@ -1830,6 +1830,66 @@ class TestOverlayWidgetLifecycle(unittest.TestCase):
                         wiz.destroy()
                 except Exception:
                     pass
+
+    def test_alt7_and_alt8_direct_screen_capture_without_consent_prompt(self):
+        overlay = sco.SmartCodingOverlay(self.root)
+        overlay.app = self.fake_app
+        self.fake_app.smart_coding_overlay = overlay
+        try:
+            overlay.hide_overlay()
+            overlay.update()
+
+            # Compliance lock still blocks both Alt+7 and Alt+8
+            with patch.object(
+                overlay.compliance_guard,
+                "is_authorized_practice_environment",
+                return_value=sco.ComplianceStatus(allowed=False, reason="Locked Browser", detected_app="seb.exe"),
+            ):
+                overlay.switch_to_code_editor()
+                self.assertEqual(overlay.analysis_state, "Error")
+                overlay.recheck_compliance()
+                overlay.trigger_mcq_analysis()
+                self.assertEqual(overlay.analysis_state, "Error")
+
+            overlay.recheck_compliance()
+
+            # Alt+8 shares screen & analyzes MCQ immediately without opening CaptureConsentModal
+            overlay.has_capture_consent = False
+            with patch.object(sco, "CaptureConsentModal") as modal_mock, \
+                 patch.object(overlay, "_run_mcq_capture_cycle") as mcq_cycle_mock:
+                overlay.trigger_mcq_analysis()
+                self.assertFalse(modal_mock.called)
+                self.assertTrue(overlay.has_capture_consent)
+                self.assertEqual(overlay.active_tab_var.get(), "MCQs")
+                start = time.time()
+                while not mcq_cycle_mock.called and (time.time() - start) < 1.0:
+                    overlay.update()
+                    time.sleep(0.02)
+                self.assertTrue(mcq_cycle_mock.called)
+
+            # Alt+7 shares screen & analyzes Code immediately without opening CaptureConsentModal
+            overlay.has_capture_consent = False
+            with patch.object(sco, "CaptureConsentModal") as modal_mock, \
+                 patch.object(overlay, "_run_capture_cycle") as code_cycle_mock:
+                overlay.switch_to_code_editor()
+                self.assertFalse(modal_mock.called)
+                self.assertTrue(overlay.has_capture_consent)
+                self.assertEqual(overlay.active_tab_var.get(), "Code")
+                start = time.time()
+                while not code_cycle_mock.called and (time.time() - start) < 1.0:
+                    overlay.update()
+                    time.sleep(0.02)
+                code_cycle_mock.assert_called_with(force_extract=True, force_regenerate=False)
+
+            # Queued switch when another analysis is already in flight
+            overlay._analysis_in_flight = True
+            overlay._cancel_event.clear()
+            overlay.trigger_mcq_analysis()
+            self.assertEqual(overlay._pending_hotkey_mode, "mcq")
+            self.assertTrue(overlay._cancel_event.is_set())
+            overlay._analysis_in_flight = False
+        finally:
+            overlay.close_overlay()
 
 
 if __name__ == "__main__":
