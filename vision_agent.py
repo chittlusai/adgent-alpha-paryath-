@@ -132,8 +132,72 @@ def robust_screen_capture(bbox=None):
 
 try:
     from google import genai as _genai
+    from google.genai import types as _genai_types
 except Exception:
     _genai = None
+    _genai_types = None
+
+GEMINI_MODELS_PRIORITY = [
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-latest",
+]
+
+AI_PROVIDER_LINKS = [
+    ("nvidia", "🟢 NVIDIA (~40 RPM)", "https://build.nvidia.com/explore/discover"),
+    ("groq", "⚡ Groq (1k/day)", "https://console.groq.com/keys"),
+    ("gemini", "✨ Gemini (AI Studio)", "https://aistudio.google.com/app/apikey"),
+    ("openrouter", "🌐 OpenRouter", "https://openrouter.ai/keys"),
+]
+
+AI_MODEL_CHOICES = [
+    "Auto-Best (Recommended)",
+    # NVIDIA NIM (Free ~40 RPM, Verified Live)
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "poolside/laguna-xs-2.1",
+    "minimaxai/minimax-m3.1-flash",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "nvidia/nemotron-3.5-bolt-e4b",
+    # GroqCloud (Free ~30 RPM / 1,000 RPD Fast Coding)
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+    # Google Gemini
+    "gemini-2.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite-preview",
+    # OpenRouter
+    "google/gemini-2.5-flash",
+    "qwen/qwen-2.5-coder-32b-instruct",
+    "deepseek/deepseek-chat",
+    "openai/gpt-4o-mini",
+    "nvidia/nemotron-3.5-super-vl:free",
+]
+
+def _split_api_keys(raw_keys: str) -> list[str]:
+    """Split comma/semicolon-separated API keys cleanly while stripping quotes and whitespace."""
+    parts = []
+    for item in str(raw_keys or "").replace(";", ",").split(","):
+        cleaned = str(item or "").strip().strip('"').strip("'").strip()
+        if cleaned and cleaned not in parts:
+            parts.append(cleaned)
+    return parts
+
+
+def _clean_api_key_value(key: str) -> str:
+    raw = str(key or "").strip().strip('"').strip("'").strip()
+    if "," in raw or ";" in raw:
+        return ", ".join(_split_api_keys(raw))
+    return raw
+
+try:
+    from smart_coding_overlay import SmartCodingOverlay
+except Exception:
+    SmartCodingOverlay = None
 
 ctk.set_appearance_mode("Dark")
 
@@ -149,6 +213,7 @@ DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
 os.makedirs(DATA_DIR, exist_ok=True)
 
 SESSION_FILE = os.path.join(DATA_DIR, ".alpha_session.json")
+API_CONFIG_FILE = os.path.join(DATA_DIR, ".api_settings.json")
 LOCAL_DB_FILE = os.path.join(DATA_DIR, "cloud_db.json")
 ERROR_LOG_FILE = os.path.join(DATA_DIR, "error_log.txt")
 
@@ -172,21 +237,79 @@ def _clean_stray_desktop_db():
 
 _clean_stray_desktop_db()
 
-def load_session():
-    if os.path.exists(SESSION_FILE):
+def load_saved_api_config():
+    """Load permanently saved API keys and model preference (independent of account login/logout)."""
+    cfg = {}
+    if os.path.exists(API_CONFIG_FILE):
         try:
-            with open(SESSION_FILE, "r") as f:
-                return json.load(f)
+            with open(API_CONFIG_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+                if isinstance(raw, dict):
+                    cfg = raw
         except Exception:
             pass
-    return {}
+    if not cfg.get("api_key") and os.path.exists(SESSION_FILE):
+        try:
+            with open(SESSION_FILE, "r", encoding="utf-8") as f:
+                sraw = json.load(f)
+                if isinstance(sraw, dict) and sraw.get("api_key"):
+                    cfg["api_key"] = _clean_api_key_value(sraw.get("api_key", ""))
+                    if sraw.get("openrouter_model") and not cfg.get("openrouter_model"):
+                        cfg["openrouter_model"] = sraw.get("openrouter_model")
+        except Exception:
+            pass
+    return cfg
+
+
+def save_saved_api_config(api_key=None, preferred_model=None, force_clear_key=False):
+    """Persist API keys & model permanently until the user explicitly edits or clears them."""
+    cfg = load_saved_api_config()
+    if force_clear_key:
+        cfg["api_key"] = ""
+    elif api_key is not None:
+        clean_k = _clean_api_key_value(api_key)
+        if clean_k:
+            cfg["api_key"] = clean_k
+    if preferred_model is not None and str(preferred_model).strip():
+        cfg["openrouter_model"] = str(preferred_model).strip()
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(API_CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+    except Exception:
+        pass
+
+
+def load_session():
+    data = {}
+    if os.path.exists(SESSION_FILE):
+        try:
+            with open(SESSION_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+                if isinstance(raw, dict):
+                    data = raw
+        except Exception:
+            pass
+    saved_api = load_saved_api_config()
+    if not data.get("api_key") and saved_api.get("api_key"):
+        data["api_key"] = saved_api["api_key"]
+    if not data.get("openrouter_model") and saved_api.get("openrouter_model"):
+        data["openrouter_model"] = saved_api["openrouter_model"]
+    return data
+
 
 def save_session(data):
     try:
-        with open(SESSION_FILE, "w") as f:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(SESSION_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
     except Exception:
         pass
+    if isinstance(data, dict) and (data.get("api_key") or data.get("openrouter_model")):
+        save_saved_api_config(
+            api_key=data.get("api_key") or None,
+            preferred_model=data.get("openrouter_model") or None,
+        )
 
 FIREBASE_URL = "https://alpha-agent-2d55f-default-rtdb.firebaseio.com"
 
@@ -533,6 +656,11 @@ def revoke_latest_update():
         _firebase_request("/system_config/changelog", method="PUT", data="Latest update revoked by administrator.")
         return True, latest_version, APP_VERSION, f"Revoked {latest_version}. History is now empty and broadcasts cleared."
 
+ONLY_US_WHITELIST = (
+    "26311DS620", "26B11AI855", "26B11DS115", "26B11DS204",
+    "26B11DS407", "26B11DS507", "26B11DS514", "26B11DS529", "26B11DS678", "26B11EC141"
+)
+
 def get_system_lock_info():
     """Fetch remote campus lock / kill-switch status from Firebase."""
     data = _firebase_request("/system_lock", timeout=4)
@@ -540,7 +668,86 @@ def get_system_lock_info():
         return data
     return {"enabled": False, "notice": "", "updated_by": "ROOT_ADMIN"}
 
-def set_system_lock(enabled: bool, notice: str = ""):
+def has_system_lock_exceptions(lock_info=None):
+    """Return True if remote system lock defines any exempt roll numbers or groups."""
+    lock = lock_info if isinstance(lock_info, dict) else get_system_lock_info()
+    if not isinstance(lock, dict):
+        return False
+    for key in ("unblocked_rolls", "exempt_rolls", "allowed_rolls", "unblocked_groups", "exempt_groups"):
+        vals = lock.get(key)
+        if isinstance(vals, (list, tuple, set)) and any(str(v).strip() for v in vals):
+            return True
+    return False
+
+def get_unblocked_rolls_for_lock(lock_info=None, user_groups=None, features_data=None):
+    """Resolve uppercase roll numbers explicitly exempt from active campus lock."""
+    lock = lock_info if isinstance(lock_info, dict) else get_system_lock_info()
+    allowed = set()
+    if not isinstance(lock, dict):
+        return allowed
+
+    for key in ("unblocked_rolls", "exempt_rolls", "allowed_rolls"):
+        vals = lock.get(key)
+        if isinstance(vals, (list, tuple, set)):
+            allowed.update(str(v).strip().upper() for v in vals if str(v).strip())
+
+    exempt_groups = set()
+    for key in ("unblocked_groups", "exempt_groups"):
+        vals = lock.get(key)
+        if isinstance(vals, (list, tuple, set)):
+            exempt_groups.update(str(v).strip().lower() for v in vals if str(v).strip())
+
+    groups = user_groups if isinstance(user_groups, dict) else get_user_groups()
+    if isinstance(groups, dict):
+        for g_name, g_data in groups.items():
+            if not isinstance(g_data, dict):
+                continue
+            g_lower = str(g_name).strip().lower()
+            if g_lower in exempt_groups or g_data.get("unblock_lock") is True:
+                for member in (g_data.get("members") or []):
+                    m_norm = str(member).strip().upper()
+                    if m_norm:
+                        allowed.add(m_norm)
+
+    feat = features_data if isinstance(features_data, dict) else None
+    if feat is None and exempt_groups:
+        feat = _firebase_request("/features/smart_interviews")
+    if isinstance(feat, dict) and not feat.get("maintenance_disabled", False):
+        if bool(feat.get("unblock_authorized_users", False)):
+            for u in (feat.get("authorized_users") or []):
+                u_norm = str(u).strip().upper()
+                if u_norm:
+                    allowed.add(u_norm)
+    return allowed
+
+def is_system_lock_exempt(roll="", role="", lock_info=None, user_groups=None, features_data=None):
+    """Verify whether the given role or roll number is unblocked when campus lock is active."""
+    if str(role or "").strip().lower() == "admin":
+        return True
+    lock = lock_info if isinstance(lock_info, dict) else get_system_lock_info()
+    if not isinstance(lock, dict) or not bool(lock.get("enabled", False)):
+        return True
+    norm_roll = str(roll or "").strip().upper()
+    if not norm_roll:
+        return False
+    return norm_roll in get_unblocked_rolls_for_lock(lock, user_groups=user_groups, features_data=features_data)
+
+def format_system_lock_admin_status(lock_info):
+    """Build admin UI lock status label text and color."""
+    if not isinstance(lock_info, dict) or not bool(lock_info.get("enabled", False)):
+        return "[STATUS: 🟢 UNLOCKED — NORMAL OPERATION]", NEON_GREEN
+    unblocked_groups = [str(g).strip() for g in (lock_info.get("unblocked_groups") or []) if str(g).strip()]
+    unblocked_rolls = [str(r).strip().upper() for r in (lock_info.get("unblocked_rolls") or []) if str(r).strip()]
+    if unblocked_groups or unblocked_rolls:
+        parts = []
+        if unblocked_groups:
+            parts.append(", ".join(unblocked_groups))
+        if unblocked_rolls:
+            parts.append(f"{len(unblocked_rolls)} rolls")
+        return f"[STATUS: 🔒 LOCKED (UNBLOCKED: {' | '.join(parts)})]", WARNING
+    return "[STATUS: 🔒 LOCKED — ALL STUDENTS DISABLED]", DANGER
+
+def set_system_lock(enabled: bool, notice: str = "", unblocked_rolls=None, unblocked_groups=None):
     """Toggle remote campus lock in Firebase Realtime Database (Admin only)."""
     payload = {
         "enabled": bool(enabled),
@@ -549,6 +756,10 @@ def set_system_lock(enabled: bool, notice: str = ""):
         "updated_by": "ROOT_ADMIN",
         "timestamp": int(time.time())
     }
+    if unblocked_rolls is not None:
+        payload["unblocked_rolls"] = [str(r).strip().upper() for r in unblocked_rolls if str(r).strip()]
+    if unblocked_groups is not None:
+        payload["unblocked_groups"] = [str(g).strip() for g in unblocked_groups if str(g).strip()]
     return _firebase_request("/system_lock", method="PUT", data=payload, timeout=6)
 
 # ── Backend engine ────────────────────────────────────────────────────────────
@@ -559,16 +770,25 @@ class AntigravityBackend:
     2. Google Gemini API (AIzaSy...) - Official Google GenAI SDK with multi-model auto-failover
     """
     def __init__(self, api_key="", preferred_model=None):
-        self.raw_keys = [k.strip() for k in str(api_key).replace(";", ",").split(",") if k.strip()]
+        self.raw_keys = _split_api_keys(api_key)
         self.key_idx  = 0
         self.client   = None
         self.provider = "gemini"
         self.preferred_model = preferred_model
+        self._preferred_model = None
+        self._lock_cache = None
+        self.last_quota_info = {}
+        self._key_health = {}
+        self.last_failover_note = ""
         if self.raw_keys:
             self._init_client()
 
     def _detect_provider(self, key):
-        k = str(key).strip()
+        k = _clean_api_key_value(key)
+        if k.startswith("nvapi-"):
+            return "nvidia"
+        if k.startswith("gsk_"):
+            return "groq"
         if k.startswith("sk-or-") or k.startswith("sk-"):
             return "openrouter"
         return "gemini"
@@ -578,42 +798,220 @@ class AntigravityBackend:
             return ""
         return self.raw_keys[self.key_idx % len(self.raw_keys)]
 
+    def select_key_index(self, idx: int):
+        """Switch active API key slot cleanly to idx and reinitialize client."""
+        if not self.raw_keys:
+            return
+        self.key_idx = int(idx) % len(self.raw_keys)
+        self._preferred_model = None
+        self._init_client()
+
+    @staticmethod
+    def _classify_key_error(err_msg: str) -> tuple[str, float]:
+        """Classify failure severity and temporary skip duration for failover."""
+        msg = str(err_msg or "")
+        low = msg.lower()
+        if "CAMPUS ACCESS SUSPENDED" in msg or "NO_UPLINK" in msg:
+            return ("global_stop", 0.0)
+        if any(x in msg for x in ("401", "403", "API_KEY_INVALID", "PERMISSION_DENIED")) or "invalid_api_key" in low or "incorrect api key" in low:
+            return ("dead", 900.0)
+        if any(x in msg for x in ("429", "RESOURCE_EXHAUSTED", "402")) or "rate_limit" in low:
+            return ("cooldown", 60.0)
+        return ("offline", 45.0)
+
+    def mark_key_failure(self, idx: int, err_msg: str):
+        """Record a provider/key outage so subsequent calls route to live backup providers."""
+        kind, wait_s = self._classify_key_error(err_msg)
+        if kind == "global_stop":
+            return
+        self._key_health[int(idx)] = {
+            "status": kind,
+            "until": time.time() + wait_s,
+            "reason": str(err_msg or "")[:160],
+        }
+
+    def mark_key_success(self, idx: int):
+        """Clear any outage state for a key once it serves a response."""
+        self._key_health.pop(int(idx), None)
+
+    def is_key_healthy(self, idx: int) -> bool:
+        h = self._key_health.get(int(idx))
+        if not h:
+            return True
+        if time.time() >= float(h.get("until") or 0.0):
+            self._key_health.pop(int(idx), None)
+            return True
+        return False
+
+    def _pick_key_candidates(self, require_vision: bool = False) -> list[int]:
+        """Return ordered key indices starting at active key, prioritizing healthy keys."""
+        if not self.raw_keys:
+            return []
+        n = len(self.raw_keys)
+        start = self.key_idx % n
+        order = [(start + step) % n for step in range(n)]
+        capable = [
+            i for i in order
+            if not (require_vision and self._detect_provider(self.raw_keys[i]) == "groq")
+        ]
+        if not capable:
+            return []
+        healthy = [i for i in capable if self.is_key_healthy(i)]
+        cooling = [i for i in capable if i not in healthy and (self._key_health.get(i, {}).get("status") != "dead")]
+        dead = [i for i in capable if i not in healthy and i not in cooling]
+        return healthy + cooling + dead
+
     def _init_client(self):
         cur_key = self._get_current_key()
         if not cur_key:
             self.client = None
             return
         self.provider = self._detect_provider(cur_key)
-        if self.provider == "openrouter":
-            self.client = "OPENROUTER_ONLINE"
+        if self.provider in ("openrouter", "nvidia", "groq"):
+            self.client = f"{self.provider.upper()}_ONLINE"
         else:
             if _genai and cur_key:
                 try:
-                    self.client = _genai.Client(api_key=cur_key)
+                    if _genai_types and hasattr(_genai_types, "HttpOptions"):
+                        self.client = _genai.Client(
+                            api_key=cur_key,
+                            http_options=_genai_types.HttpOptions(timeout=12000),
+                        )
+                    else:
+                        self.client = _genai.Client(api_key=cur_key)
                 except Exception:
-                    self.client = None
+                    self.client = "GEMINI_REST_ONLINE"
+            elif cur_key:
+                self.client = "GEMINI_REST_ONLINE"
             else:
                 self.client = None
 
-    def _rotate_key(self):
+    def _check_campus_lock_cached(self):
+        """Cache remote Firebase system lock check for 30s to avoid blocking every AI API call."""
+        now = time.time()
+        cache = getattr(self, "_lock_cache", None)
+        if cache and (now - cache[0]) < 30.0:
+            if cache[1]:
+                raise RuntimeError("CAMPUS ACCESS SUSPENDED: Agent Prayath is temporarily disabled for students by college administration.")
+            return
+        try:
+            sess = load_session()
+            role = sess.get("role", "")
+            roll = sess.get("roll", "")
+            if str(role).strip().lower() == "admin":
+                self._lock_cache = (now, False)
+                return
+            lock_info = get_system_lock_info()
+            locked = bool(lock_info.get("enabled")) and not is_system_lock_exempt(roll, role, lock_info)
+            self._lock_cache = (now, locked)
+            if locked:
+                raise RuntimeError("CAMPUS ACCESS SUSPENDED: Agent Prayath is temporarily disabled for students by college administration.")
+        except Exception as ex:
+            if "CAMPUS ACCESS SUSPENDED" in str(ex):
+                raise ex
+
+    def fetch_key_rate_limits(self) -> dict:
+        """Query live API key rate/credit metadata where supported (OpenRouter auth/key, Groq headers, NIM)."""
+        cur_key = self._get_current_key()
+        prov = getattr(self, "provider", "gemini")
+        if not cur_key:
+            return {"provider": "none", "known": False}
+        if prov == "openrouter":
+            try:
+                req = urllib.request.Request(
+                    "https://openrouter.ai/api/v1/auth/key",
+                    headers={
+                        "Authorization": f"Bearer {cur_key}",
+                        "User-Agent": "AgentPrayath/4.2",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                data = payload.get("data") or payload or {}
+                info = {
+                    "provider": "openrouter",
+                    "known": True,
+                    "limit": data.get("limit"),
+                    "limit_remaining": data.get("limit_remaining"),
+                    "usage": data.get("usage"),
+                    "usage_daily": data.get("usage_daily"),
+                    "rate_limit": data.get("rate_limit") or {},
+                }
+                self.last_quota_info = info
+                return info
+            except Exception as exc:
+                return {"provider": "openrouter", "known": False, "error": str(exc)}
+        if prov == "groq":
+            try:
+                req = urllib.request.Request(
+                    "https://api.groq.com/openai/v1/models",
+                    headers={"Authorization": f"Bearer {cur_key}", "User-Agent": "AgentPrayath/4.2"},
+                )
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                info = {"provider": "groq", "known": True, "headers": hdrs, "rpm_limit": 30, "rpd_limit": 1000}
+                self.last_quota_info = info
+                return info
+            except Exception as exc:
+                return {"provider": "groq", "known": False, "error": str(exc)}
+        if prov == "nvidia":
+            info = {"provider": "nvidia", "known": True, "rpm_limit": 40}
+            self.last_quota_info = info
+            return info
+        return {"provider": prov, "known": False}
+
+    def _rotate_key(self, require_vision: bool = False, tried_indices: set[int] | None = None):
         if len(self.raw_keys) > 1:
-            self.key_idx = (self.key_idx + 1) % len(self.raw_keys)
-            self._init_client()
-            return True
+            tried = set(tried_indices or set())
+            n = len(self.raw_keys)
+            capable = []
+            for step in range(1, n):
+                nxt_idx = (self.key_idx + step) % n
+                if nxt_idx in tried:
+                    continue
+                nxt_prov = self._detect_provider(self.raw_keys[nxt_idx])
+                if require_vision and nxt_prov == "groq":
+                    continue
+                capable.append(nxt_idx)
+            if capable:
+                healthy = [i for i in capable if self.is_key_healthy(i)]
+                target = healthy[0] if healthy else capable[0]
+                self.select_key_index(target)
+                return True
+            if not require_vision and (self.key_idx + 1) % n not in tried:
+                self.select_key_index((self.key_idx + 1) % n)
+                return True
         return False
 
+    def _encode_image_bytes(self, img):
+        """Encode PIL Image cleanly & fast (compact JPEG <=1440px, or tiny PNG) for low vision latency."""
+        import io
+        from PIL import Image as _PILImage
+        if hasattr(img, "mode") and img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        if hasattr(img, "width") and hasattr(img, "height") and max(img.width, img.height) > 1440:
+            ratio = 1440.0 / max(img.width, img.height)
+            resampling = getattr(_PILImage, "Resampling", _PILImage)
+            img = img.resize(
+                (max(1, int(img.width * ratio)), max(1, int(img.height * ratio))),
+                resampling.LANCZOS,
+            )
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=88, optimize=True)
+        jpg_bytes = buf.getvalue()
+        if len(jpg_bytes) <= 450_000:
+            return "image/jpeg", jpg_bytes
+        buf_png = io.BytesIO()
+        img.save(buf_png, format="PNG", optimize=True)
+        png_bytes = buf_png.getvalue()
+        if len(png_bytes) < len(jpg_bytes):
+            return "image/png", png_bytes
+        return "image/jpeg", jpg_bytes
+
     def _image_to_data_uri(self, img):
-        import io, base64
-        try:
-            if hasattr(img, "mode") and img.mode not in ("RGB", "L"):
-                img = img.convert("RGB")
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=92)
-            return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-        except Exception:
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        import base64
+        mime, raw = self._encode_image_bytes(img)
+        return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
 
     def _sys(self, lang, format_type="competitive", mode="optimal"):
         base = f"You are an expert autonomous software engineer specialised in {lang}. "
@@ -643,44 +1041,90 @@ class AntigravityBackend:
             code = "\n".join(lines).strip()
         return code
 
-    def _openrouter_call(self, prompt, sys_inst="", image=None, images=None, temperature=0.1, preferred_model=None, max_tokens=None):
-        """Execute multimodal or text completion request through OpenRouter API gateway."""
-        try:
-            sess = load_session()
-            if sess.get("role") != "admin":
-                lock_info = get_system_lock_info()
-                if lock_info.get("enabled"):
-                    raise RuntimeError("CAMPUS ACCESS SUSPENDED: Agent Prayath is temporarily disabled for students by college administration.")
-        except Exception as ex:
-            if "CAMPUS ACCESS SUSPENDED" in str(ex):
-                raise ex
-
-        cur_key = self._get_current_key()
-        has_vision = (image is not None) or (images is not None and len(images) > 0)
-        pref = (preferred_model or getattr(self, "preferred_model", None) or "").strip()
-
-        if has_vision:
-            base_models = [
+    _OPENAI_COMPAT_PROVIDERS = {
+        "openrouter": {
+            "url": "https://openrouter.ai/api/v1/chat/completions",
+            "vision_models": [
                 "google/gemini-2.5-flash",
                 "google/gemini-2.5-flash-lite",
                 "openai/gpt-4o-mini",
                 "google/gemini-flash-latest",
                 "qwen/qwen2.5-vl-72b-instruct",
                 "nvidia/nemotron-3.5-super-vl:free",
-                "google/gemini-2.5-pro"
-            ]
-        else:
-            base_models = [
+            ],
+            "text_models": [
                 "google/gemini-2.5-flash",
                 "qwen/qwen-2.5-coder-32b-instruct",
                 "deepseek/deepseek-chat",
                 "google/gemini-2.5-flash-lite",
                 "openai/gpt-4o-mini",
-                "google/gemini-2.5-pro"
-            ]
+            ],
+        },
+        "nvidia": {
+            "url": "https://integrate.api.nvidia.com/v1/chat/completions",
+            "vision_models": [
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "nvidia/nemotron-3.5-bolt-e4b",
+                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+            ],
+            "text_models": [
+                "poolside/laguna-xs-2.1",
+                "minimaxai/minimax-m3.1-flash",
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "nvidia/nemotron-3.5-lightning-30b-a3b",
+            ],
+        },
+        "groq": {
+            "url": "https://api.groq.com/openai/v1/chat/completions",
+            "vision_models": [],
+            "text_models": [
+                "openai/gpt-oss-120b",
+                "qwen/qwen3.8-27b",
+                "openai/gpt-oss-20b",
+            ],
+        },
+    }
 
+    @classmethod
+    def _model_matches_provider(cls, model_name: str, provider_name: str, has_vision: bool = False) -> bool:
+        """Return True when a user-selected model belongs to provider_name and fits vision constraints."""
+        m = str(model_name or "").strip()
+        if not m or m == "Auto-Best (Recommended)":
+            return False
+        if provider_name == "gemini":
+            return m.startswith("gemini-")
+        cfg = cls._OPENAI_COMPAT_PROVIDERS.get(provider_name) or {}
+        if has_vision and not cfg.get("vision_models"):
+            return False
+        known = set(cfg.get("vision_models", []) if has_vision else (cfg.get("vision_models", []) + cfg.get("text_models", [])))
+        if m in known:
+            return True
+        if provider_name == "nvidia":
+            if has_vision:
+                return m in set(cfg.get("vision_models", []))
+            return m.startswith(("nvidia/", "poolside/", "minimaxai/", "mistralai/", "z-ai/", "moonshotai/"))
+        if provider_name == "groq":
+            return (not has_vision) and m.startswith(("openai/gpt-oss-", "qwen/"))
+        if provider_name == "openrouter":
+            return "/" in m
+        return False
+
+    def _openai_compat_call(self, provider_name, prompt, sys_inst="", image=None, images=None, temperature=0.1, preferred_model=None, max_tokens=None):
+        """Unified OpenAI-compatible chat completions client for OpenRouter, NVIDIA NIM, and Groq."""
+        self._check_campus_lock_cached()
+
+        cur_key = self._get_current_key()
+        cfg = self._OPENAI_COMPAT_PROVIDERS.get(provider_name, self._OPENAI_COMPAT_PROVIDERS["openrouter"])
+        has_vision = (image is not None) or (images is not None and len(images) > 0)
+        if has_vision and not cfg["vision_models"]:
+            raise RuntimeError(
+                f"{provider_name.upper()} free tier does not support screenshot vision; use NVIDIA NIM (nvapi-...) or Gemini (AIza.../AQ...) for screen capture."
+            )
+
+        base_models = cfg["vision_models"] if has_vision else cfg["text_models"]
+        pref = (preferred_model or getattr(self, "preferred_model", None) or "").strip()
         models_to_try = []
-        if pref and pref != "Auto-Best (Recommended)":
+        if pref and self._model_matches_provider(pref, provider_name, has_vision=has_vision):
             models_to_try.append(pref)
         for m in base_models:
             if m not in models_to_try:
@@ -695,20 +1139,19 @@ class AntigravityBackend:
             if image is not None:
                 user_content.append({
                     "type": "image_url",
-                    "image_url": {"url": self._image_to_data_uri(image)}
+                    "image_url": {"url": self._image_to_data_uri(image)},
                 })
             elif images:
                 for im in images[:6]:
                     user_content.append({
                         "type": "image_url",
-                        "image_url": {"url": self._image_to_data_uri(im)}
+                        "image_url": {"url": self._image_to_data_uri(im)},
                     })
             messages.append({"role": "user", "content": user_content})
         else:
             messages.append({"role": "user", "content": prompt})
 
-        # Cap max_tokens to prevent OpenRouter from refusing requests on accounts with low starter credits
-        effective_max_tokens = max_tokens if max_tokens is not None else (350 if has_vision else 2048)
+        effective_max_tokens = max_tokens if max_tokens is not None else (500 if has_vision else 2048)
 
         last_err = None
         for model_name in models_to_try:
@@ -717,22 +1160,31 @@ class AntigravityBackend:
                     "model": model_name,
                     "messages": messages,
                     "temperature": temperature,
-                    "max_tokens": effective_max_tokens
+                    "max_tokens": effective_max_tokens,
                 }
-                req_bytes = json.dumps(payload).encode("utf-8")
+                req_headers = {
+                    "Authorization": f"Bearer {cur_key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "AgentPrayath/4.2",
+                }
+                if provider_name == "openrouter":
+                    req_headers["HTTP-Referer"] = "https://github.com/chittlusai/adgent-alpha-paryath-"
+                    req_headers["X-Title"] = "Agent Prayath"
+
                 req = urllib.request.Request(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    data=req_bytes,
-                    headers={
-                        "Authorization": f"Bearer {cur_key}",
-                        "HTTP-Referer": "https://github.com/chittlusai/adgent-alpha-paryath-",
-                        "X-Title": "Agent Prayath",
-                        "Content-Type": "application/json",
-                        "User-Agent": "AgentPrayath/4.0"
-                    }
+                    cfg["url"],
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=req_headers,
                 )
-                with urllib.request.urlopen(req, timeout=30) as resp:
+                with urllib.request.urlopen(req, timeout=16) as resp:
+                    hdrs = {k.lower(): v for k, v in resp.headers.items()}
                     res_json = json.loads(resp.read().decode("utf-8"))
+                    self.last_quota_info = {
+                        "provider": provider_name,
+                        "model": model_name,
+                        "headers": hdrs,
+                        "usage": res_json.get("usage") or {},
+                    }
                     choices = res_json.get("choices", [])
                     if choices and "message" in choices[0]:
                         raw_text = choices[0]["message"].get("content", "")
@@ -743,240 +1195,394 @@ class AntigravityBackend:
                 err_body = ""
                 try: err_body = he.read().decode("utf-8")
                 except Exception: pass
-                last_err = RuntimeError(f"OpenRouter HTTP {he.code}: {err_body}")
-                if he.code in (429, 402):
-                    if self._rotate_key():
-                        cur_key = self._get_current_key()
-                        continue
-                if he.code in (404, 502, 503, 504, 429, 402):
+                hdrs = {k.lower(): v for k, v in getattr(he, "headers", {}).items()}
+                self.last_quota_info = {
+                    "provider": provider_name,
+                    "model": model_name,
+                    "headers": hdrs,
+                    "http_status": he.code,
+                    "error_body": err_body,
+                }
+                last_err = RuntimeError(f"{provider_name.capitalize()} HTTP {he.code}: {err_body}")
+                if he.code in (404, 502, 503, 504):
                     continue
                 raise last_err
             except Exception as e:
                 last_err = e
                 err_str = str(e)
-                if any(x in err_str for x in ["404", "503", "429", "402", "timeout", "timed out"]):
+                if any(x in err_str for x in ["404", "503"]) and not isinstance(e, (TimeoutError, urllib.error.URLError)):
                     continue
                 raise e
 
         if last_err:
             raise last_err
-        raise RuntimeError("OpenRouter failed to return content across all fallback models.")
+        raise RuntimeError(f"{provider_name.capitalize()} failed across all fallback models.")
+
+    def _openrouter_call(self, prompt, sys_inst="", image=None, images=None, temperature=0.1, preferred_model=None, max_tokens=None):
+        """Execute multimodal or text completion request through OpenRouter API gateway."""
+        return self._openai_compat_call(
+            "openrouter", prompt, sys_inst=sys_inst, image=image, images=images,
+            temperature=temperature, preferred_model=preferred_model, max_tokens=max_tokens,
+        )
+
+    def _gemini_rest_generate(self, contents, config, model_name, api_key):
+        """Direct Gemini v1beta REST fallback supporting text, multimodal PIL images, and JSON output."""
+        import base64
+        parts = []
+        items = contents if isinstance(contents, (list, tuple)) else [contents]
+        for item in items:
+            if isinstance(item, str):
+                parts.append({"text": item})
+            elif hasattr(item, "save"):
+                mime, raw = self._encode_image_bytes(item)
+                parts.append({
+                    "inlineData": {
+                        "mimeType": mime,
+                        "data": base64.b64encode(raw).decode("ascii"),
+                    }
+                })
+
+        payload = {"contents": [{"parts": parts}]}
+        sys_inst = (config or {}).get("system_instruction")
+        if sys_inst:
+            payload["systemInstruction"] = {"parts": [{"text": str(sys_inst)}]}
+
+        gen_cfg = {}
+        if "temperature" in (config or {}):
+            gen_cfg["temperature"] = config["temperature"]
+        if (config or {}).get("response_mime_type"):
+            gen_cfg["responseMimeType"] = config["response_mime_type"]
+        if (config or {}).get("thinking_level"):
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": config["thinking_level"]}
+        if gen_cfg:
+            payload["generationConfig"] = gen_cfg
+
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+                "User-Agent": "AgentPrayath/4.2",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                res_json = json.loads(resp.read().decode("utf-8"))
+                self.last_quota_info = {
+                    "provider": "gemini",
+                    "model": model_name,
+                    "headers": hdrs,
+                    "usage": res_json.get("usageMetadata") or {},
+                }
+        except urllib.error.HTTPError as he:
+            err_body = ""
+            try:
+                err_body = he.read().decode("utf-8")
+            except Exception:
+                pass
+            hdrs = {k.lower(): v for k, v in getattr(he, "headers", {}).items()}
+            self.last_quota_info = {
+                "provider": "gemini",
+                "model": model_name,
+                "headers": hdrs,
+                "http_status": he.code,
+                "error_body": err_body,
+            }
+            raise RuntimeError(f"Gemini HTTP {he.code}: {err_body}")
+
+        cands = res_json.get("candidates") or []
+        text_parts = []
+        if cands:
+            for p in cands[0].get("content", {}).get("parts", []):
+                if "text" in p:
+                    text_parts.append(p["text"])
+        return type("_GeminiRestResp", (), {"text": "\n".join(text_parts)})()
 
     def _generate_with_fallback(self, contents, config):
-        """Execute multimodal or text completion request through Google GenAI SDK."""
-        try:
-            sess = load_session()
-            if sess.get("role") != "admin":
-                lock_info = get_system_lock_info()
-                if lock_info.get("enabled"):
-                    raise RuntimeError("CAMPUS ACCESS SUSPENDED: Agent Prayath is temporarily disabled for students by college administration.")
-        except Exception as ex:
-            if "CAMPUS ACCESS SUSPENDED" in str(ex):
-                raise ex
+        """Execute multimodal or text completion request with fast working-model stickiness and REST fallback."""
+        self._check_campus_lock_cached()
 
-        models_to_try = [
-            "gemini-2.5-flash",
-            "gemini-2.0-flash",
-            "gemini-1.5-flash",
-            "gemini-flash-latest",
-            "gemini-2.5-flash-lite",
-            "gemini-2.0-flash-lite",
-            "gemini-1.5-pro",
-            "gemini-2.5-pro",
-            "gemini-pro-latest"
-        ]
+        cur_key = self._get_current_key()
+        ordered_models = list(GEMINI_MODELS_PRIORITY)
+        pref = getattr(self, "_preferred_model", None)
+        if pref and pref in ordered_models:
+            ordered_models.remove(pref)
+            ordered_models.insert(0, pref)
+        user_pref = str(getattr(self, "preferred_model", None) or "").strip()
+        if self._model_matches_provider(user_pref, "gemini"):
+            if user_pref in ordered_models:
+                ordered_models.remove(user_pref)
+            ordered_models.insert(0, user_pref)
+
+        sdk_cfg = {k: v for k, v in (config or {}).items() if k != "thinking_level"}
         last_err = None
-        for model_name in models_to_try:
+        rate_limited_hops = 0
+        for model_name in ordered_models:
+            used_rest_directly = False
             try:
-                return self.client.models.generate_content(
-                    model=model_name, contents=contents, config=config
-                )
+                if self.client == "GEMINI_REST_ONLINE" or not hasattr(self.client, "models"):
+                    used_rest_directly = True
+                    resp = self._gemini_rest_generate(contents, config, model_name, cur_key)
+                else:
+                    # Prefer REST directly when thinking_level is requested or fallback to SDK
+                    if (config or {}).get("thinking_level"):
+                        try:
+                            used_rest_directly = True
+                            resp = self._gemini_rest_generate(contents, config, model_name, cur_key)
+                        except Exception as think_ex:
+                            if "thinking" in str(think_ex).lower():
+                                used_rest_directly = False
+                                resp = self.client.models.generate_content(
+                                    model=model_name, contents=contents, config=sdk_cfg
+                                )
+                            else:
+                                raise think_ex
+                    else:
+                        resp = self.client.models.generate_content(
+                            model=model_name, contents=contents, config=sdk_cfg
+                        )
+                self._preferred_model = model_name
+                return resp
             except Exception as e:
                 last_err = e
                 err_str = str(e)
-                if any(x in err_str for x in ["404", "NOT_FOUND", "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "quota"]):
+                if "thinking" in err_str.lower() and (config or {}).get("thinking_level"):
+                    # Retry same model immediately without thinking_level
+                    no_think = dict(config or {})
+                    no_think.pop("thinking_level", None)
+                    config = no_think
+                    try:
+                        used_rest_directly = True
+                        resp = self._gemini_rest_generate(contents, config, model_name, cur_key)
+                        self._preferred_model = model_name
+                        return resp
+                    except Exception as retry_e:
+                        last_err = retry_e
+                        err_str = str(retry_e)
+                if any(x in err_str for x in ["429", "RESOURCE_EXHAUSTED", "quota"]):
+                    rate_limited_hops += 1
+                    # Free-tier RPD quotas are per-model; hop across Flash/2.5/Lite before failing
+                    if rate_limited_hops >= 4:
+                        raise last_err
                     continue
+                if any(x in err_str.lower() for x in ["404", "not_found", "503", "unavailable", "no longer available", "timed out", "timeout"]):
+                    continue
+                if not used_rest_directly and self.client != "GEMINI_REST_ONLINE" and cur_key:
+                    try:
+                        resp = self._gemini_rest_generate(contents, config, model_name, cur_key)
+                        self._preferred_model = model_name
+                        return resp
+                    except Exception as rest_ex:
+                        last_err = rest_ex
+                        r_str = str(rest_ex)
+                        if any(x in r_str for x in ["429", "RESOURCE_EXHAUSTED", "quota"]):
+                            rate_limited_hops += 1
+                            if rate_limited_hops >= 4:
+                                raise rest_ex
+                            continue
+                        if any(x in r_str.lower() for x in ["404", "not_found", "503", "unavailable", "timed out", "timeout"]):
+                            continue
+                        raise rest_ex
                 raise e
         if last_err:
             raise last_err
 
-    def from_text(self, prompt, lang, format_type="competitive", mode="optimal"):
-        for _ in range(max(1, len(self.raw_keys))):
-            if not self.client: raise RuntimeError("NO_UPLINK")
-            sys_inst = self._sys(lang, format_type, mode)
+    def _call_active_provider(
+        self,
+        *,
+        prompt=None,
+        contents=None,
+        sys_inst="",
+        image=None,
+        images=None,
+        temperature=0.1,
+        max_tokens=None,
+    ):
+        """Dispatch one completion request on whichever provider slot is currently active."""
+        if self.provider in ("openrouter", "nvidia", "groq"):
+            return self._openai_compat_call(
+                self.provider,
+                prompt=prompt if prompt is not None else "",
+                sys_inst=sys_inst,
+                image=image,
+                images=images,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        payload_contents = contents if contents is not None else (
+            [prompt, image] if image is not None else prompt
+        )
+        r = self._generate_with_fallback(
+            contents=payload_contents,
+            config={"system_instruction": sys_inst, "temperature": temperature},
+        )
+        return r.text
+
+    def _execute_with_failover(self, call_fn, require_vision: bool = False):
+        """Run call_fn across healthy configured keys, auto-switching on any dead or offline provider."""
+        if not self.raw_keys or not self.client:
+            raise RuntimeError("NO_UPLINK")
+        candidates = self._pick_key_candidates(require_vision=require_vision)
+        if not candidates:
+            raise RuntimeError(
+                "No vision-capable provider available. Groq free tier is text-only; add NVIDIA NIM (nvapi-...) or Gemini (AIza.../AQ...)."
+            )
+
+        last_err = None
+        failed_providers = []
+        for idx in candidates:
+            self.select_key_index(idx)
+            prov = self.provider
             try:
-                if self.provider == "openrouter":
-                    res = self._openrouter_call(prompt=prompt, sys_inst=sys_inst, temperature=0.1)
-                else:
-                    r = self._generate_with_fallback(contents=prompt, config={"system_instruction": sys_inst, "temperature": 0.1})
-                    res = r.text
-                return self._clean(res)
-            except Exception as e:
-                if any(x in str(e) for x in ["429", "RESOURCE_EXHAUSTED", "402"]):
-                    if self._rotate_key(): continue
-                raise e
+                res = call_fn()
+                self.mark_key_success(idx)
+                self.last_failover_note = (
+                    f"{', '.join(failed_providers)} -> {prov}" if failed_providers else ""
+                )
+                return res
+            except Exception as exc:
+                last_err = exc
+                msg = str(exc)
+                if "CAMPUS ACCESS SUSPENDED" in msg:
+                    raise
+                self.mark_key_failure(idx, msg)
+                failed_providers.append(prov)
+        raise last_err
+
+    def from_text(self, prompt, lang, format_type="competitive", mode="optimal"):
+        sys_inst = self._sys(lang, format_type, mode)
+        raw = self._execute_with_failover(
+            lambda: self._call_active_provider(prompt=prompt, sys_inst=sys_inst, temperature=0.1),
+            require_vision=False,
+        )
+        return self._clean(raw)
 
     def from_image(self, image, lang, prompt=None, sys_inst=None, format_type="competitive", mode="optimal"):
-        for _ in range(max(1, len(self.raw_keys))):
-            if not self.client: raise RuntimeError("NO_UPLINK")
-            p  = prompt or f"Read the coding question on screen and write the solution in {lang}."
-            si = sys_inst or self._sys(lang, format_type, mode)
-            try:
-                if self.provider == "openrouter":
-                    res = self._openrouter_call(prompt=p, sys_inst=si, image=image, temperature=0.1)
-                else:
-                    r = self._generate_with_fallback(contents=[p, image], config={"system_instruction": si, "temperature": 0.1})
-                    res = r.text
-                return self._clean(res)
-            except Exception as e:
-                if any(x in str(e) for x in ["429", "RESOURCE_EXHAUSTED", "402"]):
-                    if self._rotate_key(): continue
-                raise e
+        p = prompt or f"Read the coding question on screen and write the solution in {lang}."
+        si = sys_inst or self._sys(lang, format_type, mode)
+        raw = self._execute_with_failover(
+            lambda: self._call_active_provider(prompt=p, sys_inst=si, image=image, temperature=0.1),
+            require_vision=True,
+        )
+        return self._clean(raw)
 
     def generate_viva_notes(self, code, lang):
-        for _ in range(max(1, len(self.raw_keys))):
-            if not self.client: raise RuntimeError("NO_UPLINK")
-            prompt = (f"Review this {lang} code:\n\n{code}\n\n"
-                      "Provide a concise viva & exam preparation sheet in this exact format:\n"
-                      "1. ALGORITHM OVERVIEW (3 simple bullet points explaining the core logic)\n"
-                      "2. COMPLEXITY ANALYSIS (Time Complexity: O(?), Space Complexity: O(?))\n"
-                      "3. 3 COMMON VIVA QUESTIONS WITH MODEL ANSWERS (Questions an examiner or interviewer will ask about this code)")
-            sys_inst = "You are a university computer science professor preparing students for viva examinations."
-            try:
-                if self.provider == "openrouter":
-                    res = self._openrouter_call(prompt=prompt, sys_inst=sys_inst, temperature=0.2)
-                else:
-                    r = self._generate_with_fallback(contents=prompt, config={"system_instruction": sys_inst, "temperature": 0.2})
-                    res = r.text
-                return res.strip()
-            except Exception as e:
-                if any(x in str(e) for x in ["429", "RESOURCE_EXHAUSTED", "402"]):
-                    if self._rotate_key(): continue
-                raise e
+        prompt = (
+            f"Review this {lang} code:\n\n{code}\n\n"
+            "Provide a concise viva & exam preparation sheet in this exact format:\n"
+            "1. ALGORITHM OVERVIEW (3 simple bullet points explaining the core logic)\n"
+            "2. COMPLEXITY ANALYSIS (Time Complexity: O(?), Space Complexity: O(?))\n"
+            "3. 3 COMMON VIVA QUESTIONS WITH MODEL ANSWERS (Questions an examiner or interviewer will ask about this code)"
+        )
+        sys_inst = "You are a university computer science professor preparing students for viva examinations."
+        raw = self._execute_with_failover(
+            lambda: self._call_active_provider(prompt=prompt, sys_inst=sys_inst, temperature=0.2),
+            require_vision=False,
+        )
+        return raw.strip()
 
     def predict_test_cases(self, code, lang):
-        for _ in range(max(1, len(self.raw_keys))):
-            if not self.client: raise RuntimeError("NO_UPLINK")
-            prompt = (f"Review this {lang} code:\n\n{code}\n\n"
-                      "Generate 3 diverse test cases with inputs, expected outputs, and explain 2 critical edge cases (e.g. boundary values, zero, negative numbers, empty input).")
-            sys_inst = "You are a competitive programming judge creating rigorous test suites."
-            try:
-                if self.provider == "openrouter":
-                    res = self._openrouter_call(prompt=prompt, sys_inst=sys_inst, temperature=0.2)
-                else:
-                    r = self._generate_with_fallback(contents=prompt, config={"system_instruction": sys_inst, "temperature": 0.2})
-                    res = r.text
-                return res.strip()
-            except Exception as e:
-                if any(x in str(e) for x in ["429", "RESOURCE_EXHAUSTED", "402"]):
-                    if self._rotate_key(): continue
-                raise e
+        prompt = (
+            f"Review this {lang} code:\n\n{code}\n\n"
+            "Generate 3 diverse test cases with inputs, expected outputs, and explain 2 critical edge cases (e.g. boundary values, zero, negative numbers, empty input)."
+        )
+        sys_inst = "You are a competitive programming judge creating rigorous test suites."
+        raw = self._execute_with_failover(
+            lambda: self._call_active_provider(prompt=prompt, sys_inst=sys_inst, temperature=0.2),
+            require_vision=False,
+        )
+        return raw.strip()
 
     def solve_smart_interviews_mcq(self, image):
         """Analyze test question screenshot and output question, options, correct answer with explanation."""
-        for _ in range(max(1, len(self.raw_keys))):
-            if not self.client: raise RuntimeError("NO_UPLINK")
-            sys_inst = (
-                "You are an elite, 100% accurate technical exam solver for assessments (Smart Interviews, HackerRank, Mettle, campus placement tests).\n"
-                "Analyze the provided image with absolute precision.\n\n"
-                "RULES FOR 100% PERFECT ACCURACY:\n"
-                "1. Identify the question number and text accurately.\n"
-                "2. If the question includes code (C, C++, Java, Python, SQL, DSA):\n"
-                "   - Mentally trace the code execution line by line.\n"
-                "   - Carefully evaluate pointers, recursion, 0-based indexing, operator precedence, loops, and conditions.\n"
-                "3. Read ALL choices (A, B, C, D):\n"
-                "   - If choices are labeled 1, 2, 3, 4 or radio buttons without letters:\n"
-                "     Choice 1 / 1st radio -> A\n"
-                "     Choice 2 / 2nd radio -> B\n"
-                "     Choice 3 / 3rd radio -> C\n"
-                "     Choice 4 / 4th radio -> D\n"
-                "4. Format the first line(s) of your answer strictly as:\n"
-                "   Q<number>: [Option Letter]  (e.g. Q4: B or Q1: C)\n"
-                "   If multiple questions are visible on screen, output an answer line for EACH visible question:\n"
-                "   Q1: A\n"
-                "   Q2: C\n"
-                "5. Follow with:\n"
-                "   🎯 CORRECT ANSWER: [Option Letter] <Full text of the verified option>\n"
-                "   💡 EXPLANATION: <1-2 sentences of logical proof explaining why this option is correct>\n"
-            )
-            user_prompt = "Carefully solve all active test question(s) in this screenshot and provide the verified correct option letters."
-            try:
-                if self.provider == "openrouter":
-                    res = self._openrouter_call(prompt=user_prompt, sys_inst=sys_inst, image=image, temperature=0.1, max_tokens=450)
-                else:
-                    r = self._generate_with_fallback(contents=[user_prompt, image], config={"system_instruction": sys_inst, "temperature": 0.1})
-                    res = r.text
-                return res.strip()
-            except Exception as e:
-                if any(x in str(e) for x in ["429", "RESOURCE_EXHAUSTED", "402"]):
-                    if self._rotate_key(): continue
-                raise e
+        sys_inst = (
+            "You are an elite, 100% accurate technical exam solver for assessments (Smart Interviews, HackerRank, Mettle, campus placement tests).\n"
+            "Analyze the provided image with absolute precision.\n\n"
+            "RULES FOR 100% PERFECT ACCURACY:\n"
+            "1. Identify the question number and text accurately.\n"
+            "2. If the question includes code (C, C++, Java, Python, SQL, DSA):\n"
+            "   - Mentally trace the code execution line by line.\n"
+            "   - Carefully evaluate pointers, recursion, 0-based indexing, operator precedence, loops, and conditions.\n"
+            "3. Read ALL choices (A, B, C, D):\n"
+            "   - If choices are labeled 1, 2, 3, 4 or radio buttons without letters:\n"
+            "     Choice 1 / 1st radio -> A\n"
+            "     Choice 2 / 2nd radio -> B\n"
+            "     Choice 3 / 3rd radio -> C\n"
+            "     Choice 4 / 4th radio -> D\n"
+            "4. Format the first line(s) of your answer strictly as:\n"
+            "   Q<number>: [Option Letter]  (e.g. Q4: B or Q1: C)\n"
+            "   If multiple questions are visible on screen, output an answer line for EACH visible question:\n"
+            "   Q1: A\n"
+            "   Q2: C\n"
+            "5. Follow with:\n"
+            "   🎯 CORRECT ANSWER: [Option Letter] <Full text of the verified option>\n"
+            "   💡 EXPLANATION: <1-2 sentences of logical proof explaining why this option is correct>\n"
+        )
+        user_prompt = "Carefully solve all active test question(s) in this screenshot and provide the verified correct option letters."
+        raw = self._execute_with_failover(
+            lambda: self._call_active_provider(prompt=user_prompt, sys_inst=sys_inst, image=image, temperature=0.1, max_tokens=450),
+            require_vision=True,
+        )
+        return raw.strip()
 
     def solve_smart_interviews_mcq_clip(self, frames):
         """Analyze multi-frame screen recording across 3 seconds to avoid question cut-off."""
-        for _ in range(max(1, len(self.raw_keys))):
-            if not self.client: raise RuntimeError("NO_UPLINK")
-            sys_inst = (
-                "You are an elite exam proctor analyzing multiple frames recorded over 3 seconds of a test screen.\n"
-                "The user scrolled through the test page to reveal all parts of the question, code snippet, and all options (A, B, C, D).\n"
-                "Reconstruct the complete question and all options across the frames.\n\n"
-                "RULES FOR 100% PERFECT ACCURACY:\n"
-                "1. If code is present, trace execution line by line to calculate the exact output.\n"
-                "2. Map choices 1, 2, 3, 4 to A, B, C, D respectively.\n"
-                "3. The first line(s) of your output MUST state the question number and correct option letter:\n"
-                "   Q<number>: [Option Letter]  (e.g. Q4: B)\n"
-                "   If multiple questions were captured across frames, list each one (e.g. Q1: B, Q2: D).\n"
-                "4. Follow with:\n"
-                "   🎯 CORRECT ANSWER: [Option Letter] <Full text of the correct option>\n"
-                "   💡 EXPLANATION: <1-2 sentences of proof explaining why this option is correct>\n"
-            )
-            user_prompt = "Read the question and options across these 3-second recording frames and output the exact active question number and correct option letter."
-            try:
-                if self.provider == "openrouter":
-                    res = self._openrouter_call(prompt=user_prompt, sys_inst=sys_inst, images=frames[:6], temperature=0.1, max_tokens=450)
-                else:
-                    contents = [user_prompt] + frames[:6]
-                    r = self._generate_with_fallback(contents=contents, config={"system_instruction": sys_inst, "temperature": 0.1})
-                    res = r.text
-                return res.strip()
-            except Exception as e:
-                if any(x in str(e) for x in ["429", "RESOURCE_EXHAUSTED", "402"]):
-                    if self._rotate_key(): continue
-                raise e
+        sys_inst = (
+            "You are an elite exam proctor analyzing multiple frames recorded over 3 seconds of a test screen.\n"
+            "The user scrolled through the test page to reveal all parts of the question, code snippet, and all options (A, B, C, D).\n"
+            "Reconstruct the complete question and all options across the frames.\n\n"
+            "RULES FOR 100% PERFECT ACCURACY:\n"
+            "1. If code is present, trace execution line by line to calculate the exact output.\n"
+            "2. Map choices 1, 2, 3, 4 to A, B, C, D respectively.\n"
+            "3. The first line(s) of your output MUST state the question number and correct option letter:\n"
+            "   Q<number>: [Option Letter]  (e.g. Q4: B)\n"
+            "   If multiple questions were captured across frames, list each one (e.g. Q1: B, Q2: D).\n"
+            "4. Follow with:\n"
+            "   🎯 CORRECT ANSWER: [Option Letter] <Full text of the correct option>\n"
+            "   💡 EXPLANATION: <1-2 sentences of proof explaining why this option is correct>\n"
+        )
+        user_prompt = "Read the question and options across these 3-second recording frames and output the exact active question number and correct option letter."
+        raw = self._execute_with_failover(
+            lambda: self._call_active_provider(
+                prompt=user_prompt,
+                contents=[user_prompt] + list(frames[:6]),
+                sys_inst=sys_inst,
+                images=frames[:6],
+                temperature=0.1,
+                max_tokens=450,
+            ),
+            require_vision=True,
+        )
+        return raw.strip()
 
     def solve_smart_interviews_code(self, image, lang="Python 3"):
         """Read coding problem screenshot and generate 100% optimal executable code solution."""
-        for _ in range(max(1, len(self.raw_keys))):
-            if not self.client: raise RuntimeError("NO_UPLINK")
-            sys_inst = (
-                f"You are a competitive programming world champion solving this coding assessment problem in {lang}.\n"
-                "Analyze the problem screenshot with extreme precision:\n"
-                "- Full problem statement and logic\n"
-                "- Input format (check if T test cases are given or single test case)\n"
-                "- Output format (exact case, spaces, and newlines)\n"
-                "- Constraints (N, K, memory and time limits: write O(N) or O(N log N) optimal solutions)\n"
-                "- Sample test cases\n\n"
-                "CRITICAL ASSESSMENT & PLATFORM RULES:\n"
-                "1. ALWAYS read input from Standard Input (stdin / input() / sys.stdin / cin / Scanner) and write to Standard Output (stdout / print / cout / System.out.println).\n"
-                "2. If T test cases are mentioned in the input format, read T first and loop T times.\n"
-                "3. In Python: include `import sys` if needed; for large inputs use `sys.stdin.read().split()`.\n"
-                "4. In C++: use `#include <iostream>`, `#include <vector>`, `#include <string>`, `using namespace std;` and `int main()`.\n"
-                "5. In Java: use `public class Main` or `public class Solution` with `Scanner` or `BufferedReader`.\n"
-                "6. Output ONLY runnable, clean executable code. Do NOT output conversational text, preambles, or markdown.\n"
-                "7. The very first line MUST be runnable code or standard imports."
-            )
-            user_prompt = f"Read the coding problem on this screen and write the optimal, complete solution in {lang} that passes 100% of visible and hidden test cases."
-            try:
-                if self.provider == "openrouter":
-                    res = self._openrouter_call(prompt=user_prompt, sys_inst=sys_inst, image=image, temperature=0.1, max_tokens=2500)
-                else:
-                    r = self._generate_with_fallback(contents=[user_prompt, image], config={"system_instruction": sys_inst, "temperature": 0.1})
-                    res = r.text
-                return self._clean(res)
-            except Exception as e:
-                if any(x in str(e) for x in ["429", "RESOURCE_EXHAUSTED", "402"]):
-                    if self._rotate_key(): continue
-                raise e
+        sys_inst = (
+            f"You are a competitive programming world champion solving this coding assessment problem in {lang}.\n"
+            "Analyze the problem screenshot with extreme precision:\n"
+            "- Full problem statement and logic\n"
+            "- Input format (check if T test cases are given or single test case)\n"
+            "- Output format (exact case, spaces, and newlines)\n"
+            "- Constraints (N, K, memory and time limits: write O(N) or O(N log N) optimal solutions)\n"
+            "- Sample test cases\n\n"
+            "CRITICAL ASSESSMENT & PLATFORM RULES:\n"
+            "1. ALWAYS read input from Standard Input (stdin / input() / sys.stdin / cin / Scanner) and write to Standard Output (stdout / print / cout / System.out.println).\n"
+            "2. If T test cases are mentioned in the input format, read T first and loop T times.\n"
+            "3. In Python: include `import sys` if needed; for large inputs use `sys.stdin.read().split()`.\n"
+            "4. In C++: use `#include <iostream>`, `#include <vector>`, `#include <string>`, `using namespace std;` and `int main()`.\n"
+            "5. In Java: use `public class Main` or `public class Solution` with `Scanner` or `BufferedReader`.\n"
+            "6. Output ONLY runnable, clean executable code. Do NOT output conversational text, preambles, or markdown.\n"
+            "7. The very first line MUST be runnable code or standard imports."
+        )
+        user_prompt = f"Read the coding problem on this screen and write the optimal, complete solution in {lang} that passes 100% of visible and hidden test cases."
+        raw = self._execute_with_failover(
+            lambda: self._call_active_provider(prompt=user_prompt, sys_inst=sys_inst, image=image, temperature=0.1, max_tokens=2500),
+            require_vision=True,
+        )
+        return self._clean(raw)
 
 # ── HACKER THEME TOKENS ─────────────────────────────────────────────────────
 BG         = "#030303"
@@ -1016,7 +1622,7 @@ class HackerEntry(ctk.CTkEntry):
                          font=FM, height=38, corner_radius=0, border_width=2, **kwargs)
 
 # ── CLOUD AUTO-UPDATER ENGINE ────────────────────────────────────────────────
-APP_VERSION = "v4.2"
+APP_VERSION = "v4.3"
 GITHUB_REPO_URL = "https://github.com/chittlusai/adgent-alpha-paryath-.git"
 GITHUB_RAW_URL = "https://raw.githubusercontent.com/chittlusai/adgent-alpha-paryath-/main/vision_agent.py"
 GITHUB_BINARY_URL = "https://raw.githubusercontent.com/chittlusai/adgent-alpha-paryath-/main/dist/AgentPrayath.exe"
@@ -1280,10 +1886,7 @@ def perform_system_update(log_callback=None):
     curr_sess = load_session()
     is_admin = (curr_sess.get("role") == "admin")
     user_roll = str(curr_sess.get("roll", "")).strip().upper()
-    only_us_whitelist = {
-        "26311DS620", "26B11AI855", "26B11DS115", "26B11DS204",
-        "26B11DS407", "26B11DS507", "26B11DS514", "26B11DS529", "26B11DS678", "26B11EC141"
-    }
+    only_us_whitelist = set(ONLY_US_WHITELIST)
     try:
         grp_data = get_user_groups()
         for gname, ginfo in grp_data.items():
@@ -1425,16 +2028,62 @@ def perform_system_update(log_callback=None):
 
 
 # ── AI UPLINK VALIDATOR (OPENROUTER & GEMINI) ──────────────────────────────────
-def validate_ai_uplink_key(api_key: str):
-    """
-    Universal API Validator supporting both OpenRouter (sk-or-...) and Google Gemini (AIzaSy...).
-    Tests live cloud connectivity and returns (is_valid: bool, status_message: str).
-    """
-    key = str(api_key).strip()
-    if not key:
-        return False, "API key cannot be empty. Please enter your OpenRouter key (sk-or-...) or Gemini key."
+def _provider_label_for_key(key: str) -> str:
+    k = _clean_api_key_value(key)
+    if k.startswith("nvapi-"):
+        return "NVIDIA NIM"
+    if k.startswith("gsk_"):
+        return "GroqCloud"
+    if k.startswith("sk-or-") or k.startswith("sk-"):
+        return "OpenRouter"
+    return "Gemini"
 
-    # 1. OpenRouter Key Validation (sk-or-... or sk-...)
+
+def _validate_single_ai_key(key: str):
+    """Validate one individual Gemini, NVIDIA NIM, GroqCloud, or OpenRouter key."""
+    key = _clean_api_key_value(key)
+    if not key:
+        return False, "API key cannot be empty. Enter Gemini (AIzaSy.../AQ...), NVIDIA NIM (nvapi-...), Groq (gsk_...), or OpenRouter (sk-or-...)."
+
+    # 1a. NVIDIA NIM Key Validation (nvapi-...)
+    if key.startswith("nvapi-"):
+        try:
+            req = urllib.request.Request(
+                "https://integrate.api.nvidia.com/v1/models",
+                headers={"Authorization": f"Bearer {key}", "User-Agent": "AgentPrayath/4.2"},
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if resp.status == 200:
+                    return True, "NVIDIA NIM Key valid & connected! (Free ~40 RPM Vision + DeepSeek/Nemotron coding)"
+        except urllib.error.HTTPError as he:
+            if he.code == 401:
+                return False, "Invalid NVIDIA NIM Key (HTTP 401). Generate a free nvapi- key at build.nvidia.com."
+            if he.code == 429:
+                return True, "NVIDIA NIM Key valid! (~40 RPM limit reached momentarily)."
+            return False, f"NVIDIA NIM returned HTTP {he.code}"
+        except Exception as ex:
+            return False, f"Could not reach NVIDIA NIM: {ex}"
+
+    # 1b. GroqCloud Key Validation (gsk_...)
+    if key.startswith("gsk_"):
+        try:
+            req = urllib.request.Request(
+                "https://api.groq.com/openai/v1/models",
+                headers={"Authorization": f"Bearer {key}", "User-Agent": "AgentPrayath/4.2"},
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if resp.status == 200:
+                    return True, "GroqCloud Key valid! (Free ~30 RPM / 1,000 RPD fast coding; pair with Gemini/NVIDIA for screenshots)"
+        except urllib.error.HTTPError as he:
+            if he.code == 401:
+                return False, "Invalid Groq Key (HTTP 401). Generate a free gsk_ key at console.groq.com."
+            if he.code == 429:
+                return True, "GroqCloud Key valid! (Rate limit 429 active, resets shortly)."
+            return False, f"GroqCloud returned HTTP {he.code}"
+        except Exception as ex:
+            return False, f"Could not reach GroqCloud: {ex}"
+
+    # 1c. OpenRouter Key Validation (sk-or-... or sk-...)
     if key.startswith("sk-or-") or key.startswith("sk-"):
         try:
             req = urllib.request.Request(
@@ -1467,38 +2116,53 @@ def validate_ai_uplink_key(api_key: str):
         except Exception as ex:
             return False, f"Could not reach OpenRouter Cloud: {ex}"
 
-    # 2. Google Gemini SDK Validation
+    # 2. Google Gemini SDK Validation (Gemini 3 & 2.5 priority with bounded timeout)
     if _genai:
-        test_models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite"]
+        test_models = [
+            "gemini-3-flash-preview",
+            "gemini-2.5-flash",
+            "gemini-3.1-flash-lite-preview",
+            "gemini-3.1-flash-lite",
+            "gemini-flash-latest",
+        ]
         try:
-            client = _genai.Client(api_key=key)
+            if _genai_types and hasattr(_genai_types, "HttpOptions"):
+                client = _genai.Client(api_key=key, http_options=_genai_types.HttpOptions(timeout=15000))
+            else:
+                client = _genai.Client(api_key=key)
             for m in test_models:
                 try:
-                    r = client.models.generate_content(model=m, contents="Test uplink")
-                    if r and r.text:
+                    r = client.models.generate_content(model=m, contents="Reply OK")
+                    if r and getattr(r, "text", None) is not None:
                         return True, f"Gemini API Key is valid and active! (Connected to {m})"
                 except Exception as ge:
                     err_str = str(ge)
-                    if "API_KEY_INVALID" in err_str or "400" in err_str:
-                        return False, f"Invalid API Key (HTTP 400). Google returned:\n{err_str}"
+                    if "API_KEY_INVALID" in err_str or "401" in err_str:
+                        return False, f"Invalid API Key. Google returned:\n{err_str}"
                     elif "403" in err_str or "PERMISSION_DENIED" in err_str:
-                        return False, f"Permission Denied (HTTP 403). Ensure Generative Language API is enabled."
+                        return False, "Permission Denied (HTTP 403). Ensure Generative Language API is enabled."
                     elif "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
                         return True, f"API Key is valid! (Rate limit 429 reached on {m}, quota will reset shortly)."
-                    elif "404" in err_str or "NOT_FOUND" in err_str:
+                    elif "404" in err_str or "NOT_FOUND" in err_str or "400" in err_str:
                         continue
                     continue
         except Exception:
             pass
 
-    # 3. Google Gemini REST Fallback
+    # 3. Google Gemini REST Fallback (x-goog-api-key supports both AIzaSy... and AQ.... keys)
     try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models?key={key}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        url = "https://generativelanguage.googleapis.com/v1beta/models"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "x-goog-api-key": key,
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             if isinstance(data, dict) and "models" in data:
-                return True, "API Key is valid and active! (Google Gemini Connected)"
+                return True, "Gemini API Key is valid and active! (Google Gemini Connected)"
             return True, "API Key connected successfully."
     except urllib.error.HTTPError as he:
         err_body = ""
@@ -1514,6 +2178,36 @@ def validate_ai_uplink_key(api_key: str):
             return False, f"Cloud returned HTTP {he.code}:\n{err_body}"
     except Exception as ex:
         return False, f"Could not reach AI Cloud: {ex}"
+
+
+def validate_ai_uplink_key(api_key: str):
+    """
+    Universal Multi-Key API Validator supporting Gemini (AIzaSy.../AQ...), NVIDIA NIM (nvapi-...),
+    GroqCloud (gsk_...), and OpenRouter (sk-or-...). Validates every comma/semicolon-separated
+    key so live backup keys succeed automatically even if another key in the chain is dead.
+    """
+    keys = _split_api_keys(api_key)
+    if not keys:
+        return False, "API key cannot be empty. Enter Gemini (AIzaSy.../AQ...), NVIDIA NIM (nvapi-...), Groq (gsk_...), or OpenRouter (sk-or-...)."
+    if len(keys) == 1:
+        return _validate_single_ai_key(keys[0])
+
+    results = []
+    live_vision = 0
+    for idx, single_k in enumerate(keys[:5], start=1):
+        label = _provider_label_for_key(single_k)
+        ok, msg = _validate_single_ai_key(single_k)
+        if ok and not single_k.startswith("gsk_"):
+            live_vision += 1
+        short = msg.splitlines()[0][:72] if msg else ("OK" if ok else "Failed")
+        tag = "OK" if ok else "DEAD"
+        results.append((ok, f"[{idx}] {label}: {tag} ({short})"))
+
+    any_ok = any(ok for ok, _ in results)
+    summary = " | ".join(line for _, line in results)
+    if any_ok and live_vision == 0:
+        summary += " | Note: Groq is text-only; add a live NVIDIA NIM or Gemini key for screen vision."
+    return any_ok, summary
 
 validate_gemini_api_key = validate_ai_uplink_key
 
@@ -1640,46 +2334,68 @@ def show_api_error_modal(parent, title, error_message, technical_details=None):
         messagebox.showerror(title, f"{error_message}\n\nDetails: {technical_details or e}")
 
 
+def build_ai_provider_link_bar(parent, compact=False, on_open=None):
+    """Render 1-click portal buttons for NVIDIA NIM, GroqCloud, Google AI Studio, and OpenRouter."""
+    wrap = ctk.CTkFrame(parent, fg_color="transparent")
+    wrap.pack(fill="x", padx=(0 if compact else 15), pady=(4, 6))
+    cols = 4 if compact else 2
+    for idx, (_pid, label, url) in enumerate(AI_PROVIDER_LINKS):
+        row = idx // cols
+        col = idx % cols
+        wrap.grid_columnconfigure(col, weight=1)
+        def _launch(u=url, lbl=label):
+            webbrowser.open(u)
+            if callable(on_open):
+                try: on_open(lbl, u)
+                except Exception: pass
+        is_primary = _pid in ("nvidia", "gemini")
+        btn = HackerButton(
+            wrap,
+            label,
+            _launch,
+            height=28 if compact else 32,
+            color=DARK_GREEN if is_primary else SURFACE,
+            hover=NEON_GREEN,
+            text_col=BG if is_primary else NEON_GREEN,
+            font=FS,
+        )
+        btn.grid(row=row, column=col, sticky="ew", padx=3, pady=3)
+    return wrap
+
+
 class ApiKeyConfigModal(ctk.CTkToplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.parent = parent
-        self.title("AGENT PRAYATH - API CONFIGURATION & TEST")
-        self.geometry("580x440")
-        self.minsize(500, 380)
+        self.title("AGENT PRAYATH - API CONFIGURATION & MODEL SELECT")
+        self.geometry("620x520")
+        self.minsize(540, 460)
         self.configure(fg_color=BG)
         self.grab_set()
 
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry(f"+{(sw-580)//2}+{(sh-440)//2}")
+        self.geometry(f"+{(sw-620)//2}+{(sh-520)//2}")
 
         self._build_ui()
 
     def _build_ui(self):
         hdr = ctk.CTkFrame(self, height=50, fg_color=SURFACE, border_width=1, border_color=DARK_GREEN)
         hdr.pack(fill="x", padx=10, pady=10); hdr.pack_propagate(False)
-        ctk.CTkLabel(hdr, text=">_ AI UPLINK (OPENROUTER / GEMINI) CONFIGURATION", font=FH2, text_color=NEON_GREEN).pack(side="left", padx=15)
+        ctk.CTkLabel(hdr, text=">_ AI UPLINK (NVIDIA / GROQ / GEMINI / OPENROUTER)", font=FH2, text_color=NEON_GREEN).pack(side="left", padx=15)
         HackerButton(hdr, "✕", self.destroy, height=28, width=32, color=SURFACE, text_col=MUTED).pack(side="right", padx=10)
 
         card = HackerCard(self)
         card.pack(fill="both", expand=True, padx=15, pady=(0, 10))
 
-        # Direct Links to get OpenRouter or Gemini Key
-        link_box = ctk.CTkFrame(card, fg_color="transparent")
-        link_box.pack(fill="x", padx=15, pady=(15, 5))
-        HackerButton(link_box, "🌐 GET OPENROUTER KEY (openrouter.ai)",
-                     lambda: webbrowser.open("https://openrouter.ai/keys"),
-                     height=28, color=SURFACE, hover=DARK_GREEN, text_col=NEON_GREEN, font=FS).pack(side="left", padx=(0, 8))
-        HackerButton(link_box, "🔑 GOOGLE AI STUDIO (GEMINI)",
-                     lambda: webbrowser.open("https://aistudio.google.com/app/apikey"),
-                     height=28, color=DARK_GREEN, hover=NEON_GREEN, text_col=BG, font=FS).pack(side="right")
+        ctk.CTkLabel(card, text="GET FREE API KEYS (CLICK ANY PROVIDER PORTAL):", font=FS, text_color=TEXT, anchor="w").pack(fill="x", padx=15, pady=(12, 2))
+        build_ai_provider_link_bar(card)
 
-        ctk.CTkLabel(card, text="PASTE OPENROUTER (sk-or-...) OR GEMINI KEY:", font=FB, text_color=NEON_GREEN, anchor="w").pack(fill="x", padx=15, pady=(10, 3))
+        ctk.CTkLabel(card, text="PASTE API KEY(S) — COMMA-SEPARATED FOR AUTO-FAILOVER (e.g. nvapi-...,gsk_...):", font=FB, text_color=NEON_GREEN, anchor="w").pack(fill="x", padx=15, pady=(8, 3))
 
         entry_row = ctk.CTkFrame(card, fg_color="transparent")
         entry_row.pack(fill="x", padx=15, pady=5)
 
-        self.key_entry = HackerEntry(entry_row, show="*", placeholder="Paste API key here (OpenRouter: sk-or-... or Gemini: AIzaSy...)...")
+        self.key_entry = HackerEntry(entry_row, show="*", placeholder="nvapi-..., gsk_..., AIzaSy.../AQ..., or sk-or-...")
         self.key_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         cur_key = self.parent.session.get("api_key", "")
         if cur_key:
@@ -1688,14 +2404,33 @@ class ApiKeyConfigModal(ctk.CTkToplevel):
         self.btn_test = HackerButton(entry_row, "⚡ TEST KEY", self._test_key, height=38, width=100, color=SURFACE, text_col=NEON_GREEN, border_color=DARK_GREEN)
         self.btn_test.pack(side="right")
 
-        self.status_lbl = ctk.CTkLabel(card, text="[*] Enter your OpenRouter or Gemini key and click 'TEST KEY' or 'SAVE & APPLY'.", font=FS, text_color=MUTED, anchor="w")
-        self.status_lbl.pack(fill="x", padx=15, pady=(2, 12))
+        model_row = ctk.CTkFrame(card, fg_color="transparent")
+        model_row.pack(fill="x", padx=15, pady=(8, 6))
+        ctk.CTkLabel(model_row, text="PREFERRED AI MODEL:", font=FS, text_color=NEON_GREEN).pack(side="left", padx=(0, 10))
+        cur_model = self.parent.session.get("openrouter_model", "Auto-Best (Recommended)")
+        if cur_model not in AI_MODEL_CHOICES:
+            cur_model = "Auto-Best (Recommended)"
+        self.model_var = ctk.StringVar(value=cur_model)
+        self.model_menu = ctk.CTkOptionMenu(
+            model_row,
+            variable=self.model_var,
+            values=AI_MODEL_CHOICES,
+            fg_color=SURFACE,
+            text_color=NEON_GREEN,
+            button_color=DARK_GREEN,
+            font=FS,
+            width=320,
+        )
+        self.model_menu.pack(side="left", fill="x", expand=True)
+
+        self.status_lbl = ctk.CTkLabel(card, text="[*] Enter API key(s), pick model (or Auto-Best), then click 'TEST KEY' or 'SAVE & APPLY'.", font=FS, text_color=MUTED, anchor="w")
+        self.status_lbl.pack(fill="x", padx=15, pady=(4, 10))
 
         # Action Buttons
         btn_box = ctk.CTkFrame(card, fg_color="transparent")
-        btn_box.pack(fill="x", padx=15, pady=(10, 15))
+        btn_box.pack(fill="x", padx=15, pady=(8, 15))
 
-        HackerButton(btn_box, "💾 SAVE & APPLY KEY", self._save_key, height=42, color=DARK_GREEN, hover=NEON_GREEN, text_col=BG).pack(side="left", fill="x", expand=True, padx=(0, 5))
+        HackerButton(btn_box, "💾 SAVE & APPLY KEY + MODEL", self._save_key, height=42, color=DARK_GREEN, hover=NEON_GREEN, text_col=BG).pack(side="left", fill="x", expand=True, padx=(0, 5))
         HackerButton(btn_box, "🗑️ CLEAR KEY", self._clear_key, height=42, color=SURFACE, text_col=DANGER, border_color=DANGER).pack(side="right", padx=(5, 0))
 
     def _test_key(self):
@@ -1704,7 +2439,7 @@ class ApiKeyConfigModal(ctk.CTkToplevel):
             self.status_lbl.configure(text="[-] Please enter an API key to test.", text_color=DANGER)
             return
         self.btn_test.configure(state="disabled")
-        self.status_lbl.configure(text="[*] Verifying AI Uplink (OpenRouter / Gemini Cloud)...", text_color=NEON_GREEN)
+        self.status_lbl.configure(text="[*] Verifying AI Uplink across configured key(s)...", text_color=NEON_GREEN)
         def _task():
             ok, msg = validate_gemini_api_key(k)
             def _ui():
@@ -1723,27 +2458,35 @@ class ApiKeyConfigModal(ctk.CTkToplevel):
         threading.Thread(target=_task, daemon=True).start()
 
     def _save_key(self):
-        k = self.key_entry.get().strip()
+        k = _clean_api_key_value(self.key_entry.get())
+        chosen_model = self.model_var.get()
         self.parent.session["api_key"] = k
+        self.parent.session["openrouter_model"] = chosen_model
+        save_saved_api_config(api_key=k, preferred_model=chosen_model, force_clear_key=(not bool(k)))
         save_session(self.parent.session)
-        self.parent.backend = AntigravityBackend(k)
+        self.parent.backend = AntigravityBackend(k, preferred_model=chosen_model)
         if hasattr(self.parent, "lbl_prof_api"):
             self.parent.lbl_prof_api.configure(text=f"API STATUS: {'ACTIVE' if k else 'OFFLINE'}",
                                                 text_color=NEON_GREEN if k else WARNING)
         if hasattr(self.parent, "_build_ai_tab") and "AI_MODULE" in getattr(self.parent, "frames", {}):
             self.parent._build_ai_tab(self.parent.frames["AI_MODULE"])
-        provider = getattr(self.parent.backend, "provider", "AI").capitalize()
-        messagebox.showinfo("API CONFIGURED", f"{provider} API Key saved and activated successfully!")
+        if getattr(self.parent, "smart_coding_overlay", None) and self.parent.smart_coding_overlay.winfo_exists():
+            self.parent.smart_coding_overlay._refresh_privacy_badge()
+        p_names = " + ".join(dict.fromkeys(_provider_label_for_key(sk) for sk in self.parent.backend.raw_keys)) or "AI"
+        messagebox.showinfo("API CONFIGURED", f"{p_names} API saved!\nActive Model: {chosen_model}")
         self.destroy()
 
     def _clear_key(self):
         self.parent.session["api_key"] = ""
+        save_saved_api_config(api_key="", force_clear_key=True)
         save_session(self.parent.session)
         self.parent.backend = AntigravityBackend("")
         if hasattr(self.parent, "lbl_prof_api"):
             self.parent.lbl_prof_api.configure(text="API STATUS: OFFLINE", text_color=WARNING)
         if hasattr(self.parent, "_build_ai_tab") and "AI_MODULE" in getattr(self.parent, "frames", {}):
             self.parent._build_ai_tab(self.parent.frames["AI_MODULE"])
+        if getattr(self.parent, "smart_coding_overlay", None) and self.parent.smart_coding_overlay.winfo_exists():
+            self.parent.smart_coding_overlay._refresh_privacy_badge()
         messagebox.showinfo("API CLEARED", "API Key cleared. AI Mode is now set to offline.")
         self.destroy()
 
@@ -3039,10 +3782,11 @@ public class Main {
 
 # ── SCREEN SNIPPER (INTERACTIVE CROP BOX) ────────────────────────────────────
 class ScreenSnipper(ctk.CTkToplevel):
-    def __init__(self, on_snip_callback, on_cancel_callback=None):
+    def __init__(self, on_snip_callback, on_cancel_callback=None, on_region_callback=None):
         super().__init__()
         self.on_snip_callback = on_snip_callback
         self.on_cancel_callback = on_cancel_callback
+        self.on_region_callback = on_region_callback
         self._snipped = False
 
         # Grab clean pre-overlay full screenshot for exact DPI proportional cropping
@@ -3140,6 +3884,7 @@ class ScreenSnipper(ctk.CTkToplevel):
         self._snipped = True
 
         try:
+            crop_box = None
             if full_img:
                 pw, ph = full_img.size
                 scale_x = pw / max(1, sw)
@@ -3153,8 +3898,11 @@ class ScreenSnipper(ctk.CTkToplevel):
                 snip_img = full_img.crop(crop_box)
             else:
                 time.sleep(0.05)
-                snip_img = robust_screen_capture(bbox=(x1, y1, x2, y2))
+                crop_box = (int(x1), int(y1), int(x2), int(y2))
+                snip_img = robust_screen_capture(bbox=crop_box)
 
+            if self.on_region_callback:
+                self.on_region_callback(crop_box)
             if self.on_snip_callback:
                 self.on_snip_callback(snip_img)
         except Exception as e:
@@ -4462,7 +5210,12 @@ class OnboardingWizard(ctk.CTk):
         _clean_stray_desktop_db()
         self.session   = load_session()
         self.cloud_db  = load_cloud_db()
+        saved_api      = load_saved_api_config()
         self.user_data = {}
+        if saved_api.get("api_key"):
+            self.user_data["api_key"] = saved_api["api_key"]
+        if saved_api.get("openrouter_model"):
+            self.user_data["openrouter_model"] = saved_api["openrouter_model"]
         self.success   = False
         self._stop_anim = threading.Event()
 
@@ -4517,15 +5270,31 @@ class OnboardingWizard(ctk.CTk):
             "Or ask the Admin to update your password in DB Admin."
         )
 
+    def _build_lock_notice(self, lock_info):
+        return (lock_info or {}).get("notice") or (
+            "SYSTEM UPGRADE & FEATURE EXPANSION IN PROGRESS:\n"
+            "Agent Prayath is currently receiving an essential system upgrade to add new assessment modules and optimize performance pipelines.\n"
+            "Student login is temporarily offline during this expansion window.\n"
+            "The agent will restore full access automatically once deployment completes."
+        )
+
+    def _abort_if_roll_locked(self, roll, lock_info=None):
+        """Block login/registration when system lock is active and roll is not explicitly exempted."""
+        info = lock_info if isinstance(lock_info, dict) else get_system_lock_info()
+        if info.get("enabled") and not is_system_lock_exempt(roll, "student", info):
+            notice = self._build_lock_notice(info)
+            messagebox.showwarning(
+                "SYSTEM UPGRADE IN PROGRESS",
+                f"⚙️ FEATURE EXPANSION ACTIVE ⚙️\n\n{notice}\n\n"
+                f"Roll number '{str(roll).strip().upper()}' is not in the active unlock list."
+            )
+            return True
+        return False
+
     def _safe_student_step(self, step_fn):
         lock_info = get_system_lock_info()
-        if lock_info.get("enabled"):
-            notice = lock_info.get("notice") or (
-                "SYSTEM UPGRADE & FEATURE EXPANSION IN PROGRESS:\n"
-                "Agent Prayath is currently receiving an essential system upgrade to add new assessment modules and optimize performance pipelines.\n"
-                "Student login is temporarily offline during this expansion window.\n"
-                "The agent will restore full access automatically once deployment completes."
-            )
+        if lock_info.get("enabled") and not has_system_lock_exceptions(lock_info):
+            notice = self._build_lock_notice(lock_info)
             messagebox.showwarning(
                 "SYSTEM UPGRADE IN PROGRESS",
                 f"⚙️ FEATURE EXPANSION ACTIVE ⚙️\n\n{notice}\n\n"
@@ -4540,8 +5309,12 @@ class OnboardingWizard(ctk.CTk):
         if lock_info.get("enabled"):
             l_banner = ctk.CTkFrame(self.content, fg_color="#0a1a24", border_width=1, border_color=DARK_GREEN)
             l_banner.pack(fill="x", padx=40, pady=(5, 8))
-            ctk.CTkLabel(l_banner, text="⚙️ SYSTEM UPGRADE & FEATURE EXPANSION ACTIVE", font=FB, text_color=NEON_GREEN).pack(pady=(6, 2))
-            ctk.CTkLabel(l_banner, text="Core assessment engines are currently undergoing maintenance updates.", font=FS, text_color=MUTED).pack(pady=(0, 6))
+            if has_system_lock_exceptions(lock_info):
+                ctk.CTkLabel(l_banner, text="⚙️ SELECTIVE ACCESS UPDATE ACTIVE", font=FB, text_color=NEON_GREEN).pack(pady=(6, 2))
+                ctk.CTkLabel(l_banner, text="Authorized Smart Interviews logins are enabled; general campus logins remain paused.", font=FS, text_color=MUTED).pack(pady=(0, 6))
+            else:
+                ctk.CTkLabel(l_banner, text="⚙️ SYSTEM UPGRADE & FEATURE EXPANSION ACTIVE", font=FB, text_color=NEON_GREEN).pack(pady=(6, 2))
+                ctk.CTkLabel(l_banner, text="Core assessment engines are currently undergoing maintenance updates.", font=FS, text_color=MUTED).pack(pady=(0, 6))
 
         ctk.CTkLabel(self.content, text="IDENTIFY YOURSELF:", font=FH1, text_color=NEON_GREEN).pack(pady=(10,10))
         HackerButton(self.content, "[1] ADMINISTRATOR LOGIN", self._render_step_admin, height=45).pack(fill="x", padx=40, pady=8)
@@ -4662,6 +5435,10 @@ class OnboardingWizard(ctk.CTk):
                 self.btn_go_student_login.pack(side="right")
             return
 
+        if self._abort_if_roll_locked(t_roll):
+            self.temp_status_lbl.configure(text=f"[-] Roll '{t_roll}' is currently restricted under campus maintenance lock.", text_color=DANGER)
+            return
+
         self._active_temp_data = data
         self._active_temp_roll = t_roll
 
@@ -4695,6 +5472,14 @@ class OnboardingWizard(ctk.CTk):
 
         t_data = self._active_temp_data
         t_roll = self._active_temp_roll
+
+        lock_info = get_system_lock_info()
+        if lock_info.get("enabled") and not (
+            is_system_lock_exempt(perm_roll, "student", lock_info)
+            or is_system_lock_exempt(t_roll, "student", lock_info)
+        ):
+            self._abort_if_roll_locked(perm_roll, lock_info=lock_info)
+            return
 
         self.temp_status_lbl.configure(text="[>>>] UPDATING RECORD WITH PERMANENT ROLL NUMBER...", text_color=NEON_GREEN)
         self.update_idletasks()
@@ -4816,6 +5601,10 @@ class OnboardingWizard(ctk.CTk):
             self.temp_roll_entry.delete(0, "end")
             self.temp_roll_entry.insert(0, roll)
             self._verify_temp_roll()
+            return
+
+        if self._abort_if_roll_locked(roll):
+            self.log_err.configure(text=f"[-] Roll '{roll}' is currently paused during campus maintenance.", text_color=DANGER)
             return
 
         saved_pw = data.get("password")
@@ -4952,6 +5741,10 @@ class OnboardingWizard(ctk.CTk):
         roll = self.reg_roll.get().strip().upper()
         if not roll: return
 
+        if self._abort_if_roll_locked(roll):
+            self.reg_err.configure(text=f"[-] Roll '{roll}' is currently paused during campus maintenance.", text_color=DANGER)
+            return
+
         pw = self.reg_pw.get()
         if len(pw) < 4:
             self.reg_err.configure(text="Password must be >= 4 characters.", text_color=DANGER)
@@ -5087,41 +5880,45 @@ class OnboardingWizard(ctk.CTk):
     def _render_step_apikey(self):
         self._stop_anim.set()
         self._clear()
-        ctk.CTkLabel(self.content, text="CONFIGURE AI UPLINK (OPENROUTER / GEMINI)", font=FH1, text_color=NEON_GREEN).pack(pady=(20,5))
-        ctk.CTkLabel(self.content, text="Connect OpenRouter or Google Gemini API to enable Autonomous AI Coding", font=FB, text_color=MUTED).pack(pady=(0,15))
+        ctk.CTkLabel(self.content, text="CONFIGURE AI UPLINK (NVIDIA / GROQ / GEMINI / OPENROUTER)", font=FH1, text_color=NEON_GREEN).pack(pady=(16,5))
+        ctk.CTkLabel(self.content, text="Get free API keys from any provider below (separate multiple keys with commas for auto-failover)", font=FB, text_color=MUTED).pack(pady=(0,12))
 
-        saved_key = self.session.get("api_key", "")
+        saved_api = load_saved_api_config()
+        saved_key = _clean_api_key_value(
+            self.user_data.get("api_key") or self.session.get("api_key") or saved_api.get("api_key", "")
+        )
         card = HackerCard(self.content)
         card.pack(fill="x", padx=20, pady=10)
 
-        # 1-Click Direct Links for OpenRouter and Gemini
-        link_box = ctk.CTkFrame(card, fg_color="transparent")
-        link_box.pack(fill="x", padx=20, pady=(15, 8))
-        HackerButton(link_box, "🌐 GET OPENROUTER KEY (openrouter.ai)",
-                     lambda: webbrowser.open("https://openrouter.ai/keys"),
-                     height=30, color=SURFACE, hover=DARK_GREEN, text_col=NEON_GREEN, font=FS).pack(side="left", padx=(0, 10))
-        HackerButton(link_box, "🔑 GOOGLE AI STUDIO (GEMINI)",
-                     lambda: webbrowser.open("https://aistudio.google.com/app/apikey"),
-                     height=30, color=DARK_GREEN, hover=NEON_GREEN, text_col=BG, font=FS).pack(side="right")
+        build_ai_provider_link_bar(card)
 
-        ctk.CTkLabel(card, text="OPENROUTER (sk-or-...) OR GEMINI KEY:", font=FB, text_color=NEON_GREEN, anchor="w").pack(fill="x", padx=20, pady=(10, 5))
+        ctk.CTkLabel(card, text="API KEY(S) (nvapi-..., gsk_..., AIzaSy..., sk-or-...):", font=FB, text_color=NEON_GREEN, anchor="w").pack(fill="x", padx=20, pady=(8, 5))
 
         entry_row = ctk.CTkFrame(card, fg_color="transparent")
         entry_row.pack(fill="x", padx=20, pady=5)
 
-        self.api_e = HackerEntry(entry_row, show="*", placeholder="Paste OpenRouter Key (sk-or-...) or Gemini Key (AIzaSy...)...")
+        self.api_e = HackerEntry(entry_row, show="*", placeholder="Paste nvapi-..., gsk_..., AIzaSy..., or sk-or-... (comma-separated)...")
         self.api_e.pack(side="left", fill="x", expand=True, padx=(0, 10))
         if saved_key: self.api_e.insert(0, saved_key)
 
         self.btn_test_api = HackerButton(entry_row, "⚡ TEST KEY", self._test_api_key_onboarding, height=38, width=110, color=SURFACE, text_col=NEON_GREEN, border_color=DARK_GREEN)
         self.btn_test_api.pack(side="right")
 
-        self.api_status_lbl = ctk.CTkLabel(card, text="[*] Enter your API key and click 'TEST KEY' or 'CONFIGURE & LAUNCH'", font=FS, text_color=MUTED, anchor="w")
+        init_lbl = (
+            f"🟢 Saved API key(s) loaded permanently ({len(_split_api_keys(saved_key))} key(s) ready)."
+            if saved_key else
+            "[*] Enter your API key and click 'TEST KEY' or 'CONFIGURE & LAUNCH'"
+        )
+        init_col = NEON_GREEN if saved_key else MUTED
+        self.api_status_lbl = ctk.CTkLabel(card, text=init_lbl, font=FS, text_color=init_col, anchor="w")
         self.api_status_lbl.pack(fill="x", padx=20, pady=(4, 15))
 
         r = self._nav()
         HackerButton(r, "CONFIGURE & LAUNCH", self._save_api, height=44).pack(side="right", padx=(10,0))
-        HackerButton(r, "SKIP TO OFFLINE MODE", self._skip_api, color=SURFACE, text_col=MUTED, height=44).pack(side="right", padx=(10,0))
+        if saved_key:
+            HackerButton(r, "⚡ KEEP SAVED API & LAUNCH", self._use_saved_api_and_launch, color=SURFACE, text_col=NEON_GREEN, height=44).pack(side="right", padx=(10,0))
+        else:
+            HackerButton(r, "SKIP TO OFFLINE MODE", self._skip_api, color=SURFACE, text_col=MUTED, height=44).pack(side="right", padx=(10,0))
         HackerButton(r, "BACK", self._render_step_identity, color=SURFACE, text_col=MUTED, height=44).pack(side="left", padx=(0,10))
 
     def _test_api_key_onboarding(self):
@@ -5186,14 +5983,35 @@ class OnboardingWizard(ctk.CTk):
                 pass
         threading.Thread(target=_task, daemon=True).start()
 
+    def _use_saved_api_and_launch(self):
+        self._stop_anim.set()
+        k = _clean_api_key_value(
+            self.api_e.get() or self.user_data.get("api_key") or load_saved_api_config().get("api_key", "")
+        )
+        if k:
+            self.user_data["api_key"] = k
+            self.user_data["startup_mode"] = "AI_MODULE"
+            save_saved_api_config(api_key=k)
+        else:
+            self.user_data["startup_mode"] = "MANUAL_OVERRIDE"
+        self._finish()
+
     def _skip_api(self):
         self._stop_anim.set()
-        self.user_data["api_key"] = ""
-        self.user_data["startup_mode"] = "MANUAL_OVERRIDE"
+        saved_k = load_saved_api_config().get("api_key", "")
+        if saved_k:
+            self.user_data["api_key"] = saved_k
+            self.user_data["startup_mode"] = "AI_MODULE"
+        else:
+            self.user_data["api_key"] = ""
+            self.user_data["startup_mode"] = "MANUAL_OVERRIDE"
         self._finish()
 
     def _finish(self):
         self._stop_anim.set()
+        saved_api = load_saved_api_config()
+        final_key = _clean_api_key_value(self.user_data.get("api_key") or saved_api.get("api_key", ""))
+        final_model = self.user_data.get("openrouter_model") or saved_api.get("openrouter_model") or "Auto-Best (Recommended)"
         self.session.update({
             "role": self.user_data.get("role", "student"),
             "name": self.user_data.get("name", "USER"),
@@ -5202,8 +6020,9 @@ class OnboardingWizard(ctk.CTk):
             "university": self.user_data.get("university", "Aditya University"),
             "password": self.user_data.get("password", ""),
             "phone": self.user_data.get("phone", "N/A"),
-            "api_key": self.user_data.get("api_key", ""),
-            "startup_mode": self.user_data.get("startup_mode", "MANUAL_OVERRIDE")
+            "api_key": final_key,
+            "openrouter_model": final_model,
+            "startup_mode": self.user_data.get("startup_mode", "AI_MODULE" if final_key else "MANUAL_OVERRIDE")
         })
         save_session(self.session)
         self.success = True
@@ -5238,6 +6057,7 @@ class AutoCoderApp(ctk.CTk):
         self.typing_speed_var = ctk.StringVar(value="Average (60 WPM)")
         self.typo_sim_var = ctk.BooleanVar(value=True)
         self.ghost_hud = None
+        self.smart_coding_overlay = None
         self.current_theme = "matrix"
         self.last_generated_code = ""
         self.last_generated_lang = "python" 
@@ -5495,10 +6315,7 @@ class AutoCoderApp(ctk.CTk):
             return False
 
         # Fast local whitelist for 'only us' group members (zero network delay)
-        only_us_whitelist = {
-            "26311DS620", "26B11AI855", "26B11DS115", "26B11DS204",
-            "26B11DS407", "26B11DS507", "26B11DS529", "26B11DS678", "26B11EC141"
-        }
+        only_us_whitelist = set(ONLY_US_WHITELIST)
         if user_roll in only_us_whitelist:
             return True
 
@@ -5536,10 +6353,7 @@ class AutoCoderApp(ctk.CTk):
         user_roll = str(self.session.get("roll", "")).strip().upper()
         user_branch = str(self.session.get("branch", "")).strip().upper()
 
-        only_us_whitelist = {
-            "26311DS620", "26B11AI855", "26B11DS115", "26B11DS204",
-            "26B11DS407", "26B11DS507", "26B11DS514", "26B11DS529", "26B11DS678", "26B11EC141"
-        }
+        only_us_whitelist = set(ONLY_US_WHITELIST)
         try:
             groups_cache = getattr(self, "user_groups_cache", None) or get_user_groups()
             for gname, ginfo in groups_cache.items():
@@ -5584,7 +6398,7 @@ class AutoCoderApp(ctk.CTk):
                     if isinstance(members, list) and user_roll in [str(m).strip().upper() for m in members]:
                         return True
                     b_flt = grp_data.get("branch_filter", "ALL BRANCHES").strip().upper()
-                    if b_flt != "ALL BRANCHES":
+                    if (not members) and b_flt != "ALL BRANCHES":
                         if b_flt in ("DS", "DATA SCIENCE") and user_branch in ("DS", "DATA SCIENCE"):
                             return True
                         if b_flt in user_branch or user_branch in b_flt:
@@ -5643,8 +6457,10 @@ class AutoCoderApp(ctk.CTk):
     def _check_system_lock_status(self):
         try:
             lock = get_system_lock_info()
-            is_locked = bool(lock.get("enabled", False))
-            is_admin = (self.session.get("role") == "admin")
+            role = self.session.get("role", "")
+            roll = self.session.get("roll", "")
+            is_admin = (role == "admin")
+            is_locked = bool(lock.get("enabled", False)) and not is_system_lock_exempt(roll, role, lock)
             notice = lock.get("notice") or (
                 "SYSTEM MAINTENANCE & FEATURE EXPANSION IN PROGRESS:\n"
                 "Agent Prayath is currently receiving an essential system upgrade to add new assessment modules and optimize performance pipelines.\n"
@@ -5653,12 +6469,10 @@ class AutoCoderApp(ctk.CTk):
             )
 
             if is_admin:
+                status_txt, status_col = format_system_lock_admin_status(lock)
                 def _admin_ui():
                     if hasattr(self, "admin_lock_status_lbl"):
-                        if is_locked:
-                            self.admin_lock_status_lbl.configure(text="[STATUS: 🔒 LOCKED — ALL STUDENTS DISABLED]", text_color=DANGER)
-                        else:
-                            self.admin_lock_status_lbl.configure(text="[STATUS: 🟢 UNLOCKED — NORMAL OPERATION]", text_color=NEON_GREEN)
+                        self.admin_lock_status_lbl.configure(text=status_txt, text_color=status_col)
                 self.after(0, _admin_ui)
                 return
 
@@ -5682,6 +6496,10 @@ class AutoCoderApp(ctk.CTk):
             try: self.tiny_mcq_window.destroy()
             except Exception: pass
             self.tiny_mcq_window = None
+        if getattr(self, "smart_coding_overlay", None):
+            try: self.smart_coding_overlay.close_overlay()
+            except Exception: pass
+            self.smart_coding_overlay = None
 
         self.abort_execution()
 
@@ -5768,6 +6586,12 @@ class AutoCoderApp(ctk.CTk):
         """Cleanup online presence when user closes the app."""
         self._shutdown_event.set()
         self.logged_out = False
+        if getattr(self, "smart_coding_overlay", None):
+            try:
+                self.smart_coding_overlay.close_overlay()
+            except Exception:
+                pass
+            self.smart_coding_overlay = None
         try:
             if hasattr(self, "kb_listener") and self.kb_listener:
                 self.kb_listener.stop()
@@ -5798,6 +6622,7 @@ class AutoCoderApp(ctk.CTk):
         self.hdr_id_lbl.pack(side="right", padx=(10,20))
 
         # Student Toolbar
+        HackerButton(hdr, "🧠 AI OVERLAY", self._open_smart_coding_overlay, height=34, color=DARK_GREEN, hover=NEON_GREEN, text_col="#000000", border_color=NEON_GREEN).pack(side="right", padx=6)
         HackerButton(hdr, "👻 GHOST HUD", self._toggle_ghost_hud, height=34, color=SURFACE, hover=DARK_GREEN, text_col=NEON_GREEN, border_color=DARK_GREEN).pack(side="right", padx=6)
         HackerButton(hdr, "🎨 STEALTH THEME", self._toggle_theme, height=34, color=SURFACE, hover=DARK_GREEN, text_col=NEON_GREEN, border_color=DARK_GREEN).pack(side="right", padx=6)
 
@@ -5922,6 +6747,12 @@ class AutoCoderApp(ctk.CTk):
     def _logout(self):
         self._shutdown_event.set()
         self.logged_out = True
+        if getattr(self, "smart_coding_overlay", None):
+            try:
+                self.smart_coding_overlay.close_overlay()
+            except Exception:
+                pass
+            self.smart_coding_overlay = None
         try:
             if hasattr(self, "kb_listener") and self.kb_listener:
                 self.kb_listener.stop()
@@ -5967,7 +6798,7 @@ class AutoCoderApp(ctk.CTk):
         threading.Thread(target=_task, daemon=True).start()
 
     def _save_ai_quick_api(self):
-        k = self.ai_quick_api_entry.get().strip() if hasattr(self, "ai_quick_api_entry") else ""
+        k = _clean_api_key_value(self.ai_quick_api_entry.get()) if hasattr(self, "ai_quick_api_entry") else ""
         if not k:
             messagebox.showwarning("NO KEY", "Please paste your Gemini API key, or switch to Offline DSA Vault.")
             return
@@ -5979,9 +6810,11 @@ class AutoCoderApp(ctk.CTk):
                     if ok:
                         self.session["api_key"] = k
                         save_session(self.session)
-                        self.backend = AntigravityBackend(k)
+                        self.backend = AntigravityBackend(k, preferred_model=self.session.get("openrouter_model", "Auto-Best (Recommended)"))
                         if hasattr(self, "lbl_prof_api"):
                             self.lbl_prof_api.configure(text="API STATUS: ACTIVE", text_color=NEON_GREEN)
+                        if getattr(self, "smart_coding_overlay", None) and self.smart_coding_overlay.winfo_exists():
+                            self.smart_coding_overlay._refresh_privacy_badge()
                         self._build_ai_tab(self.frames["AI_MODULE"])
                         self.update_status("[+] AI UPLINK CONNECTED & ACTIVE!")
                         messagebox.showinfo("AI ACTIVATED", "Gemini API connected successfully! AI Mode is now active.")
@@ -5991,9 +6824,11 @@ class AutoCoderApp(ctk.CTk):
                         if ans:
                             self.session["api_key"] = k
                             save_session(self.session)
-                            self.backend = AntigravityBackend(k)
+                            self.backend = AntigravityBackend(k, preferred_model=self.session.get("openrouter_model", "Auto-Best (Recommended)"))
                             if hasattr(self, "lbl_prof_api"):
                                 self.lbl_prof_api.configure(text="API STATUS: ACTIVE", text_color=NEON_GREEN)
+                            if getattr(self, "smart_coding_overlay", None) and self.smart_coding_overlay.winfo_exists():
+                                self.smart_coding_overlay._refresh_privacy_badge()
                             self._build_ai_tab(self.frames["AI_MODULE"])
                             self.update_status("[+] AI UPLINK CONFIGURED.")
                         else:
@@ -6017,31 +6852,24 @@ class AutoCoderApp(ctk.CTk):
             card = HackerCard(p)
             card.pack(fill="both", expand=True, padx=20, pady=20)
 
-            ctk.CTkLabel(card, text="⚡ AI UPLINK NOT CONFIGURED", font=FH1, text_color=DANGER).pack(pady=(25, 5))
-            ctk.CTkLabel(card, text="An OpenRouter (sk-or-...) or Google Gemini (AIzaSy...) key is required for AI Screen Snipping & Auto Code Generation.", font=FB, text_color=MUTED).pack(pady=(0, 15))
+            ctk.CTkLabel(card, text="⚡ AI UPLINK NOT CONFIGURED", font=FH1, text_color=DANGER).pack(pady=(18, 5))
+            ctk.CTkLabel(card, text="Connect NVIDIA NIM (nvapi-...), GroqCloud (gsk_...), Gemini (AIzaSy...), or OpenRouter (sk-or-...). Separate multiple keys with commas for auto-failover.", font=FB, text_color=MUTED).pack(pady=(0, 10))
 
-            # 1-Click Direct Links to get OpenRouter or Gemini key
+            # 1-Click Direct Links to get API keys from all 4 providers
             link_box = ctk.CTkFrame(card, fg_color=SURFACE, border_width=1, border_color=DARK_GREEN)
-            link_box.pack(fill="x", padx=30, pady=10)
-            ctk.CTkLabel(link_box, text="Choose your provider (OpenRouter or Google Gemini):", font=FS, text_color=TEXT).pack(pady=(10, 4))
-            l_row = ctk.CTkFrame(link_box, fg_color="transparent")
-            l_row.pack(fill="x", padx=15, pady=(0, 10))
-            HackerButton(l_row, "🌐 GET OPENROUTER KEY (openrouter.ai)",
-                         lambda: webbrowser.open("https://openrouter.ai/keys"),
-                         height=36, color=SURFACE, hover=DARK_GREEN, text_col=NEON_GREEN, font=FS).pack(side="left", fill="x", expand=True, padx=(0, 5))
-            HackerButton(l_row, "🔑 GET GEMINI KEY (Google AI Studio)",
-                         lambda: webbrowser.open("https://aistudio.google.com/app/apikey"),
-                         height=36, color=DARK_GREEN, hover=NEON_GREEN, text_col=BG, font=FS).pack(side="right", fill="x", expand=True, padx=(5, 0))
+            link_box.pack(fill="x", padx=30, pady=8)
+            ctk.CTkLabel(link_box, text="Get Free API Keys (click a provider portal):", font=FS, text_color=TEXT).pack(pady=(8, 2))
+            build_ai_provider_link_bar(link_box)
 
             # Inline API key entry & testing
             setup_card = ctk.CTkFrame(card, fg_color="transparent")
-            setup_card.pack(fill="x", padx=30, pady=10)
+            setup_card.pack(fill="x", padx=30, pady=8)
 
-            ctk.CTkLabel(setup_card, text="PASTE OPENROUTER (sk-or-...) OR GEMINI KEY HERE:", font=FB, text_color=NEON_GREEN, anchor="w").pack(fill="x", pady=(5, 3))
+            ctk.CTkLabel(setup_card, text="PASTE API KEY(S) (e.g. nvapi-...,gsk_...):", font=FB, text_color=NEON_GREEN, anchor="w").pack(fill="x", pady=(4, 3))
 
             entry_row = ctk.CTkFrame(setup_card, fg_color="transparent")
             entry_row.pack(fill="x", pady=5)
-            self.ai_quick_api_entry = HackerEntry(entry_row, show="*", placeholder="Paste OpenRouter Key (sk-or-...) or Gemini Key (AIzaSy...)...")
+            self.ai_quick_api_entry = HackerEntry(entry_row, show="*", placeholder="Paste nvapi-..., gsk_..., AIzaSy.../AQ..., or sk-or-... (comma-separated)...")
             self.ai_quick_api_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
 
             HackerButton(entry_row, "⚡ TEST KEY", self._test_ai_quick_api, height=38, width=110, color=SURFACE, text_col=NEON_GREEN, border_color=DARK_GREEN).pack(side="right")
@@ -6061,14 +6889,35 @@ class AutoCoderApp(ctk.CTk):
             HackerButton(alt_row, "⌨️ MANUAL OVERRIDE (AUTO-TYPER)", lambda: self.show_frame("MANUAL_OVERRIDE"), height=38, color=SURFACE, text_col=MUTED).pack(side="right", fill="x", expand=True, padx=(5, 0))
             return
 
-        # Top Bar with AI Uplink Status & Direct Link
+        # Top Bar with AI Uplink Status, Direct Provider Links & Model Switcher
         top_bar = ctk.CTkFrame(p, fg_color="transparent")
-        top_bar.pack(fill="x", padx=15, pady=(5, 5))
+        top_bar.pack(fill="x", padx=15, pady=(5, 2))
 
-        ctk.CTkLabel(top_bar, text="🟢 AI UPLINK ACTIVE (Gemini Connected)", font=FB, text_color=NEON_GREEN).pack(side="left")
+        active_provs = " + ".join(dict.fromkeys(_provider_label_for_key(sk) for sk in getattr(self.backend, "raw_keys", []) or [])) or "Gemini"
+        ctk.CTkLabel(top_bar, text=f"🟢 AI UPLINK ACTIVE ({active_provs})", font=FB, text_color=NEON_GREEN).pack(side="left")
 
-        HackerButton(top_bar, "⚙️ API SETTINGS / TEST", self._open_api_config_modal, height=30, color=SURFACE, text_col=NEON_GREEN, border_color=DARK_GREEN, font=FS).pack(side="right", padx=(5, 0))
-        HackerButton(top_bar, "🔑 GET FREE KEY", lambda: webbrowser.open("https://aistudio.google.com/app/apikey"), height=30, color=SURFACE, text_col=MUTED, font=FS).pack(side="right")
+        HackerButton(top_bar, "⚙️ API KEYS & LINKS", self._open_api_config_modal, height=30, color=SURFACE, text_col=NEON_GREEN, border_color=DARK_GREEN, font=FS).pack(side="right", padx=(5, 0))
+        ctk.CTkLabel(top_bar, text="MODEL:", font=FS, text_color=NEON_GREEN).pack(side="right", padx=(10, 4))
+        cur_m = self.session.get("openrouter_model", "Auto-Best (Recommended)")
+        if cur_m not in AI_MODEL_CHOICES:
+            cur_m = "Auto-Best (Recommended)"
+        self.ai_model_var = ctk.StringVar(value=cur_m)
+        self.ai_model_menu = ctk.CTkOptionMenu(
+            top_bar,
+            variable=self.ai_model_var,
+            values=AI_MODEL_CHOICES,
+            command=self._on_openrouter_model_changed,
+            fg_color=SURFACE,
+            text_color=NEON_GREEN,
+            button_color=DARK_GREEN,
+            font=FS,
+            width=230,
+        )
+        self.ai_model_menu.pack(side="right")
+
+        link_strip = ctk.CTkFrame(p, fg_color="transparent")
+        link_strip.pack(fill="x", padx=15, pady=(0, 4))
+        build_ai_provider_link_bar(link_strip, compact=True)
 
         # Settings Grid Card
         scard = HackerCard(p)
@@ -6111,7 +6960,8 @@ class AutoCoderApp(ctk.CTk):
         vbar.pack(fill="x", padx=15, pady=(0,8))
 
         HackerButton(vbar, "📸 CROP SCREEN SNIP (DRAG BOX)", self._start_interactive_snip, height=48).pack(side="left", fill="x", expand=True, padx=(0,6))
-        HackerButton(vbar, "🖥 FULLSCREEN CAPTURE (T-3s)", self.start_vision_generation, height=48, color=SURFACE, text_col=NEON_GREEN).pack(side="right", fill="x", expand=True, padx=(6,0))
+        HackerButton(vbar, "🖥 FULLSCREEN CAPTURE (T-3s)", self.start_vision_generation, height=48, color=SURFACE, text_col=NEON_GREEN).pack(side="left", fill="x", expand=True, padx=4)
+        HackerButton(vbar, "🧠 PERSISTENT AI OVERLAY", self._open_smart_coding_overlay, height=48, color="#0d2614", hover=NEON_GREEN, text_col=NEON_GREEN, border_color=NEON_GREEN).pack(side="right", fill="x", expand=True, padx=(6,0))
 
         ctk.CTkLabel(p, text="--- OR TYPE PROBLEM STATEMENT ---", font=FS, text_color=MUTED).pack(pady=(0,5))
 
@@ -6531,7 +7381,8 @@ class AutoCoderApp(ctk.CTk):
 
         l_act = ctk.CTkFrame(l_card, fg_color="transparent")
         l_act.pack(fill="x", padx=15, pady=(0, 10))
-        HackerButton(l_act, "🛑 ACTIVATE CAMPUS LOCK (DISABLE FOR ALL STUDENTS)", self._admin_activate_campus_lock, height=36, color=DANGER, hover="#cc0000", text_col="#ffffff", font=FB).pack(side="left", padx=(0, 10))
+        HackerButton(l_act, "🛑 ACTIVATE CAMPUS LOCK (DISABLE FOR ALL STUDENTS)", self._admin_activate_campus_lock, height=36, color=DANGER, hover="#cc0000", text_col="#ffffff", font=FB).pack(side="left", padx=(0, 8))
+        HackerButton(l_act, "🔓 UNBLOCK 'only us' ONLY", self._admin_unblock_only_us, height=36, color="#003d5c", hover="#006699", text_col="#ffffff", font=FB).pack(side="left", padx=(0, 8))
         HackerButton(l_act, "✅ DEACTIVATE LOCK (ENABLE AGENT FOR ALL)", self._admin_deactivate_campus_lock, height=36, color=DARK_GREEN, hover=NEON_GREEN, text_col=BG, font=FB).pack(side="left")
 
         self.after(500, self._refresh_admin_target_options)
@@ -6542,14 +7393,11 @@ class AutoCoderApp(ctk.CTk):
         def _task():
             try:
                 info = get_system_lock_info()
-                is_locked = bool(info.get("enabled", False))
                 notice = info.get("notice", "")
+                status_txt, status_col = format_system_lock_admin_status(info)
                 def _ui():
                     if hasattr(self, "admin_lock_status_lbl"):
-                        if is_locked:
-                            self.admin_lock_status_lbl.configure(text="[STATUS: 🔒 LOCKED — ALL STUDENTS DISABLED]", text_color=DANGER)
-                        else:
-                            self.admin_lock_status_lbl.configure(text="[STATUS: 🟢 UNLOCKED — NORMAL OPERATION]", text_color=NEON_GREEN)
+                        self.admin_lock_status_lbl.configure(text=status_txt, text_color=status_col)
                     if notice and hasattr(self, "admin_lock_msg_tb"):
                         self.admin_lock_msg_tb.delete("1.0", "end")
                         self.admin_lock_msg_tb.insert("1.0", notice)
@@ -6567,9 +7415,9 @@ class AutoCoderApp(ctk.CTk):
         set_system_lock(True, msg)
 
         # Broadcast update popup for all existing clients on campus
-        upgrade_msg = "Agent Prayath v4.2 - Core Feature Expansion & Performance Engine Upgrade. Adding advanced assessment tools & framework optimizations."
+        upgrade_msg = f"Agent Prayath {APP_VERSION} - Core Feature Expansion & Performance Engine Upgrade. Adding advanced assessment tools & framework optimizations."
         bc_payload = {
-            "version": "v4.2",
+            "version": APP_VERSION,
             "author": "ROOT_ADMIN",
             "target_audience": "ALL USERS",
             "show_popup": False,
@@ -6578,7 +7426,7 @@ class AutoCoderApp(ctk.CTk):
             "timestamp": int(time.time())
         }
         _firebase_request("/system_broadcast", method="PUT", data=bc_payload)
-        _firebase_request("/system_config/latest_version", method="PUT", data="v4.2")
+        _firebase_request("/system_config/latest_version", method="PUT", data=APP_VERSION)
         _firebase_request("/system_config/changelog", method="PUT", data=upgrade_msg)
 
         # Disable Smart Interviews access in features endpoint
@@ -6604,6 +7452,70 @@ class AutoCoderApp(ctk.CTk):
             "• Only ROOT_ADMIN has active access."
         )
 
+    def _admin_unblock_only_us(self):
+        msg = self.admin_lock_msg_tb.get("1.0", "end").strip() if hasattr(self, "admin_lock_msg_tb") else ""
+        if not msg:
+            msg = get_system_lock_info().get("notice", "Campus maintenance lock active for general students.")
+
+        groups = get_user_groups()
+        only_us_raw = groups.get("only us", {}) if isinstance(groups, dict) else {}
+        members = sorted(set(ONLY_US_WHITELIST) | {str(m).strip().upper() for m in (only_us_raw.get("members") or []) if str(m).strip()})
+
+        set_system_lock(True, msg, unblocked_rolls=members, unblocked_groups=["only us"])
+
+        group_payload = {
+            "author": "ROOT_ADMIN",
+            "branch_filter": "ALL BRANCHES",
+            "count": len(members),
+            "description": "Authorized group for Smart Interviews Test Suite (Unblocked via update)",
+            "gender_filter": "ALL",
+            "members": members,
+            "name": "only us",
+            "smart_interviews_access": True,
+            "unblock_lock": True,
+            "updated_at": int(time.time())
+        }
+        set_user_group("only us", group_payload)
+
+        _firebase_request("/features/smart_interviews", method="PUT", data={
+            "author": "ROOT_ADMIN",
+            "authorized_groups": ["only us"],
+            "authorized_users": members,
+            "enabled_for_all": False,
+            "maintenance_disabled": False,
+            "unblock_authorized_users": True,
+            "title": f"Smart Interviews Test Suite {APP_VERSION}",
+            "updated_at": int(time.time())
+        })
+
+        upd_msg = (
+            f"Agent Prayath {APP_VERSION} - Unblocked Smart Interviews ('only us') logins, "
+            "Smart Coding Overlay (NVIDIA NIM + Groq failover, Alt+8 MCQs, Alt+7 Code), and Smart Interviews Test Suite."
+        )
+        _firebase_request("/system_broadcast", method="PUT", data={
+            "version": APP_VERSION,
+            "author": "ROOT_ADMIN",
+            "target_audience": "GROUP: only us",
+            "show_popup": True,
+            "message": upd_msg,
+            "download_url": GITHUB_BINARY_URL,
+            "timestamp": int(time.time())
+        })
+        _firebase_request("/system_config/latest_version", method="PUT", data=APP_VERSION)
+        _firebase_request("/system_config/changelog", method="PUT", data=upd_msg)
+        log_update_history(APP_VERSION, upd_msg, target_audience="GROUP: only us", download_url=GITHUB_BINARY_URL, author="ROOT_ADMIN")
+
+        if hasattr(self, "admin_lock_status_lbl"):
+            status_txt, status_col = format_system_lock_admin_status({"enabled": True, "unblocked_groups": ["only us"], "unblocked_rolls": members})
+            self.admin_lock_status_lbl.configure(text=status_txt, text_color=status_col)
+
+        messagebox.showinfo(
+            "SELECTIVE UNBLOCK ACTIVE",
+            f"Unblocked {len(members)} 'only us' members & restored Smart Interviews access!\n\n"
+            "• General campus lock stays ENABLED for other students.\n"
+            f"• Targeted {APP_VERSION} update broadcast sent to GROUP: only us."
+        )
+
     def _admin_deactivate_campus_lock(self):
         set_system_lock(False, "")
 
@@ -6615,13 +7527,10 @@ class AutoCoderApp(ctk.CTk):
         _firebase_request("/features/smart_interviews", method="PUT", data={
             "author": "ROOT_ADMIN",
             "authorized_groups": ["only us"],
-            "authorized_users": [
-                "26311DS620", "26B11AI855", "26B11DS115", "26B11DS204",
-                "26B11DS407", "26B11DS507", "26B11DS514", "26B11DS529", "26B11DS678", "26B11EC141"
-            ],
+            "authorized_users": list(ONLY_US_WHITELIST),
             "enabled_for_all": False,
             "maintenance_disabled": False,
-            "title": "Smart Interviews Test Suite v4.0",
+            "title": f"Smart Interviews Test Suite {APP_VERSION}",
             "updated_at": int(time.time())
         })
 
@@ -6871,22 +7780,15 @@ class AutoCoderApp(ctk.CTk):
         ctk.CTkLabel(api_card, text="🔑 GEMINI API KEY SETUP & VERIFICATION", font=FH2, text_color=NEON_GREEN, anchor="w").pack(fill="x", padx=20, pady=(14, 4))
         ctk.CTkLabel(
             api_card,
-            text="Add your OpenRouter key (sk-or-...) or Google Gemini key (AIzaSy...). The system automatically detects your provider and validates live uplink readiness.\nOnce verified, setup is completed and the Smart Interviews Popup Window opens automatically.",
+            text="Add your NVIDIA NIM (nvapi-...), GroqCloud (gsk_...), Google Gemini (AIzaSy.../AQ...), or OpenRouter (sk-or-...) keys.\nSeparate multiple keys with commas for automatic failover (e.g. nvapi-...,gsk_...). Once verified, the Smart Interviews Popup opens automatically.",
             font=FS, text_color=MUTED, justify="left", anchor="w"
-        ).pack(fill="x", padx=20, pady=(0, 10))
+        ).pack(fill="x", padx=20, pady=(0, 8))
 
-        # Action Buttons row: Google AI Studio link & clipboard paste
+        build_ai_provider_link_bar(api_card)
+
+        # Action Buttons row: clipboard paste
         link_row = ctk.CTkFrame(api_card, fg_color="transparent")
         link_row.pack(fill="x", padx=20, pady=(0, 8))
-
-        def _open_ai_studio():
-            import webbrowser
-            webbrowser.open("https://aistudio.google.com/app/apikey")
-
-        HackerButton(link_row, "🌐 GET OPENROUTER KEY (openrouter.ai)", lambda: webbrowser.open("https://openrouter.ai/keys"),
-                     height=28, width=240, color=SURFACE, hover=DARK_GREEN, text_col=NEON_GREEN, font=FS).pack(side="left", padx=(0, 10))
-        HackerButton(link_row, "🌐 GET GEMINI KEY (Google AI Studio)", _open_ai_studio,
-                     height=28, width=240, color=SURFACE, hover=DARK_GREEN, text_col=NEON_GREEN, font=FS).pack(side="left", padx=(0, 10))
 
         def _paste_clipboard():
             try:
@@ -6898,14 +7800,14 @@ class AutoCoderApp(ctk.CTk):
                 pass
 
         HackerButton(link_row, "📋 PASTE FROM CLIPBOARD", _paste_clipboard,
-                     height=28, width=170, color=SURFACE, hover=BORDER_LT, text_col=TEXT, font=FS).pack(side="left")
+                     height=28, width=180, color=SURFACE, hover=BORDER_LT, text_col=TEXT, font=FS).pack(side="left")
 
         # Entry Row
         entry_row = ctk.CTkFrame(api_card, fg_color="transparent")
         entry_row.pack(fill="x", padx=20, pady=(0, 8))
 
         self.si_api_show_var = ctk.BooleanVar(value=False)
-        self.si_api_entry = HackerEntry(entry_row, placeholder="Paste OpenRouter Key (sk-or-...) or Gemini Key (AIzaSy...)", show="•")
+        self.si_api_entry = HackerEntry(entry_row, placeholder="Paste nvapi-..., gsk_..., AIzaSy.../AQ..., or sk-or-... (comma-separated)", show="•")
         self.si_api_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
         cur_key = self.session.get("api_key", "")
@@ -6930,27 +7832,21 @@ class AutoCoderApp(ctk.CTk):
                                         height=38, width=220, color=DARK_GREEN, hover=NEON_GREEN, text_col=BG, font=FB)
         self.btn_si_test.pack(side="left")
 
-        # OpenRouter Preferred Model Selector
+        # Preferred Model Selector (All Providers)
         model_row = ctk.CTkFrame(api_card, fg_color="transparent")
         model_row.pack(fill="x", padx=20, pady=(0, 10))
 
-        ctk.CTkLabel(model_row, text="PREFERRED OPENROUTER MODEL:", font=FS, text_color=NEON_GREEN).pack(side="left", padx=(0, 10))
-        self.si_or_model_var = ctk.StringVar(value=self.session.get("openrouter_model", "Auto-Best (Recommended)"))
+        ctk.CTkLabel(model_row, text="PREFERRED AI MODEL:", font=FS, text_color=NEON_GREEN).pack(side="left", padx=(0, 10))
+        cur_si_model = self.session.get("openrouter_model", "Auto-Best (Recommended)")
+        if cur_si_model not in AI_MODEL_CHOICES:
+            cur_si_model = "Auto-Best (Recommended)"
+        self.si_or_model_var = ctk.StringVar(value=cur_si_model)
         self.si_or_menu = ctk.CTkOptionMenu(
             model_row,
             variable=self.si_or_model_var,
-            values=[
-                "Auto-Best (Recommended)",
-                "google/gemini-2.5-flash",
-                "google/gemini-2.5-flash-lite",
-                "openai/gpt-4o-mini",
-                "qwen/qwen2.5-vl-72b-instruct",
-                "nvidia/nemotron-3.5-super-vl:free",
-                "qwen/qwen-2.5-coder-32b-instruct",
-                "deepseek/deepseek-chat"
-            ],
+            values=AI_MODEL_CHOICES,
             command=self._on_openrouter_model_changed,
-            fg_color=SURFACE, text_color=NEON_GREEN, button_color=DARK_GREEN, font=FS, width=280
+            fg_color=SURFACE, text_color=NEON_GREEN, button_color=DARK_GREEN, font=FS, width=320
         )
         self.si_or_menu.pack(side="left")
 
@@ -7022,15 +7918,16 @@ class AutoCoderApp(ctk.CTk):
             def _ui():
                 self.btn_si_test.configure(state="normal")
                 if ok:
-                    self.session["api_key"] = k
+                    clean_k = _clean_api_key_value(k)
+                    self.session["api_key"] = clean_k
                     save_session(self.session)
-                    self.backend = AntigravityBackend(k, preferred_model=self.session.get("openrouter_model", "Auto-Best (Recommended)"))
-                    p_name = "OpenRouter" if self.backend.provider == "openrouter" else "Gemini"
+                    self.backend = AntigravityBackend(clean_k, preferred_model=self.session.get("openrouter_model", "Auto-Best (Recommended)"))
+                    p_names = " + ".join(dict.fromkeys(_provider_label_for_key(sk) for sk in self.backend.raw_keys)) or "Gemini"
                     self.si_api_status.configure(
-                        text=f"✅ SETUP COMPLETED! {p_name} AI is active & verified. (Popup window opened!)",
+                        text=f"✅ SETUP COMPLETED! {p_names} AI active & verified. (Popup window opened!)",
                         text_color=NEON_GREEN
                     )
-                    self.update_status(f"[+] {p_name.upper()} API VALIDATED & SETUP COMPLETED.")
+                    self.update_status(f"[+] {p_names.upper()} API VALIDATED & SETUP COMPLETED.")
                     # Automatically open the Smart Interviews popup window
                     self.after(200, self._open_smart_interviews_popup)
                 else:
@@ -7046,7 +7943,13 @@ class AutoCoderApp(ctk.CTk):
         save_session(self.session)
         if hasattr(self, "backend") and self.backend:
             self.backend.preferred_model = chosen_model
-        self.update_status(f"[+] OPENROUTER MODEL: {chosen_model}")
+            self.backend._preferred_model = None
+        for var_name in ("ai_model_var", "si_or_model_var"):
+            v = getattr(self, var_name, None)
+            if v is not None and v.get() != chosen_model:
+                try: v.set(chosen_model)
+                except Exception: pass
+        self.update_status(f"[+] AI MODEL SELECTED: {chosen_model}")
 
     # ── PROFILE & SECURITY TAB ───────────────────────────────────────────────
     def _build_profile_tab(self, p):
@@ -7254,7 +8157,7 @@ class AutoCoderApp(ctk.CTk):
         branch = self.prof_branch.get().strip()
         phone = self.prof_phone.get().strip()
         new_pw = self.prof_pw.get().strip()
-        new_api = self.prof_api.get().strip() if hasattr(self, "prof_api") else self.session.get("api_key", "")
+        new_api = _clean_api_key_value(self.prof_api.get()) if hasattr(self, "prof_api") else self.session.get("api_key", "")
 
         if new_pw and len(new_pw) < 4:
             self.prof_msg.configure(text="Password must be at least 4 characters long.", text_color=DANGER)
@@ -7265,14 +8168,17 @@ class AutoCoderApp(ctk.CTk):
         self.session["branch"] = branch
         self.session["phone"] = phone
         self.session["api_key"] = new_api
+        save_saved_api_config(api_key=new_api, force_clear_key=(new_api == ""))
         if new_pw: self.session["password"] = new_pw
         save_session(self.session)
 
         # Re-initialize backend with new API key
-        self.backend = AntigravityBackend(new_api)
+        self.backend = AntigravityBackend(new_api, preferred_model=self.session.get("openrouter_model", "Auto-Best (Recommended)"))
         if hasattr(self, "lbl_prof_api"):
             self.lbl_prof_api.configure(text=f"API STATUS: {'ACTIVE' if new_api else 'OFFLINE'}",
                                         text_color=NEON_GREEN if new_api else WARNING)
+        if getattr(self, "smart_coding_overlay", None) and self.smart_coding_overlay.winfo_exists():
+            self.smart_coding_overlay._refresh_privacy_badge()
         if hasattr(self, "_build_ai_tab") and "AI_MODULE" in getattr(self, "frames", {}):
             self._build_ai_tab(self.frames["AI_MODULE"])
 
@@ -7515,10 +8421,54 @@ class AutoCoderApp(ctk.CTk):
     def _enable_buttons(self): pass
 
     def _start_emergency_listener(self):
+        state = {"alt": False, "fired": False}
+        alt_vk = {0x12, 0xA4, 0xA5}
+        alt_keys = {Key.alt, Key.alt_l, Key.alt_r}
+        if hasattr(Key, "alt_gr"):
+            alt_keys.add(Key.alt_gr)
+
+        def _is_alt(k):
+            return k in alt_keys or getattr(k, "vk", None) in alt_vk
+
+        def _digit_key(k):
+            vk = getattr(k, "vk", None)
+            if vk in (0x37, 0x67) or getattr(k, "char", None) == "7":
+                return "7"
+            if vk in (0x38, 0x68) or getattr(k, "char", None) == "8":
+                return "8"
+            return None
+
         def on_press(k):
-            if k in (Key.f8, Key.esc) and self.is_typing: self.abort_execution()
+            if k in (Key.f8, Key.esc) and self.is_typing:
+                self.abort_execution()
+            if _is_alt(k):
+                state["alt"] = True
+                return
+            d = _digit_key(k)
+            if state["alt"] and d and not state["fired"]:
+                state["fired"] = True
+                # Only launch from main app if overlay is not already open & listening globally
+                ov = getattr(self, "smart_coding_overlay", None)
+                try:
+                    ov_alive = bool(ov and ov.winfo_exists())
+                except Exception:
+                    ov_alive = False
+                if not ov_alive:
+                    target_fn = self._open_overlay_to_code if d == "7" else self._open_overlay_and_run_mcq
+                    try:
+                        self.after(0, target_fn)
+                    except Exception:
+                        pass
+
+        def on_release(k):
+            if _is_alt(k):
+                state["alt"] = False
+                state["fired"] = False
+            elif _digit_key(k):
+                state["fired"] = False
+
         try:
-            self.kb_listener = keyboard.Listener(on_press=on_press)
+            self.kb_listener = keyboard.Listener(on_press=on_press, on_release=on_release)
             self.kb_listener.daemon = True
             self.kb_listener.start()
         except Exception:
@@ -7653,6 +8603,63 @@ class AutoCoderApp(ctk.CTk):
 
     
     # ── STUDENT v3.0 ACTION HANDLERS ──────────────────────────────────────────
+    def _save_overlay_api_key(self, new_key):
+        clean_k = _clean_api_key_value(new_key)
+        self.session["api_key"] = clean_k
+        save_session(self.session)
+        self.backend = AntigravityBackend(
+            clean_k,
+            preferred_model=self.session.get("openrouter_model", "Auto-Best (Recommended)"),
+        )
+        if hasattr(self, "lbl_prof_api"):
+            self.lbl_prof_api.configure(
+                text=f"API STATUS: {'ACTIVE' if clean_k else 'OFFLINE'}",
+                text_color=NEON_GREEN if clean_k else WARNING,
+            )
+        if hasattr(self, "_build_ai_tab") and "AI_MODULE" in getattr(self, "frames", {}):
+            self._build_ai_tab(self.frames["AI_MODULE"])
+        self.update_status("[+] GEMINI / AI API KEY LINKED FROM OVERLAY.")
+
+    def _open_overlay_to_code(self):
+        """Global Alt+7 handler from main window: open Smart Coding Overlay focused on Code editor tab."""
+        if getattr(self, "is_system_locked", False) and self.session.get("role") != "admin":
+            return
+        self._open_smart_coding_overlay()
+        ov = getattr(self, "smart_coding_overlay", None)
+        if ov and getattr(ov, "winfo_exists", lambda: False)() and hasattr(ov, "switch_to_code_editor"):
+            ov.switch_to_code_editor()
+
+    def _open_overlay_and_run_mcq(self):
+        """Global Alt+8 handler from main window: open Smart Coding Overlay on MCQs tab & solve screen MCQ."""
+        if getattr(self, "is_system_locked", False) and self.session.get("role") != "admin":
+            return
+        self._open_smart_coding_overlay()
+        ov = getattr(self, "smart_coding_overlay", None)
+        if ov and getattr(ov, "winfo_exists", lambda: False)() and hasattr(ov, "trigger_mcq_analysis"):
+            ov.trigger_mcq_analysis()
+
+    def _open_smart_coding_overlay(self):
+        if getattr(self, "is_system_locked", False) and self.session.get("role") != "admin":
+            return
+        if SmartCodingOverlay is None:
+            messagebox.showerror("OVERLAY ERROR", "Smart Coding Overlay module could not be loaded.")
+            return
+        if not self.smart_coding_overlay or not self.smart_coding_overlay.winfo_exists():
+            self.smart_coding_overlay = SmartCodingOverlay(
+                self,
+                region_snipper_cls=ScreenSnipper,
+                api_validator=validate_ai_uplink_key,
+                api_key_saver=self._save_overlay_api_key,
+                provider_links=AI_PROVIDER_LINKS,
+                model_choices=AI_MODEL_CHOICES,
+                model_saver=self._on_openrouter_model_changed,
+            )
+        else:
+            if getattr(self.smart_coding_overlay, "is_click_through", False):
+                self.smart_coding_overlay.disable_click_through()
+            self.smart_coding_overlay.show_overlay()
+        self.update_status("[+] SMART CODING ASSISTANT OVERLAY ACTIVE.")
+
     def _toggle_ghost_hud(self):
         if getattr(self, "is_system_locked", False) and self.session.get("role") != "admin":
             return
