@@ -1676,7 +1676,7 @@ class TestOverlayWidgetLifecycle(unittest.TestCase):
                 self.assertEqual(cleared.get("api_key", ""), "")
 
     def test_selective_roll_unblock_smart_interviews_and_group_broadcast(self):
-        self.assertEqual(vision_agent.APP_VERSION, "v4.3")
+        self.assertEqual(vision_agent.APP_VERSION, "v4.4")
         for target_roll in ("26B11DS529", "26B11DS204", "26B11DS507"):
             self.assertIn(target_roll, vision_agent.ONLY_US_WHITELIST)
 
@@ -1751,6 +1751,85 @@ class TestOverlayWidgetLifecycle(unittest.TestCase):
             self.assertFalse(warn_mock.called)
             self.assertTrue(wiz._abort_if_roll_locked("26B11DS438"))
             self.assertTrue(warn_mock.called)
+
+    def test_student_login_asks_roll_first_then_unlocks_password(self):
+        selective_lock = {
+            "enabled": True,
+            "notice": "Campus maintenance active",
+            "unblocked_rolls": ["26B11DS529", "26B11DS204", "26B11DS507"],
+            "unblocked_groups": ["only us"],
+        }
+        fake_groups = {
+            "only us": {
+                "members": list(vision_agent.ONLY_US_WHITELIST),
+                "branch_filter": "ALL BRANCHES",
+                "smart_interviews_access": True,
+                "unblock_lock": True,
+            }
+        }
+        fake_students = {
+            "26B11DS529": {"name": "PRAGADA GNANA DEEP", "branch": "DS", "password": "secret"},
+            "26B11DS438": {"name": "LOCKED STUDENT", "branch": "DS", "password": "secret"},
+        }
+
+        def _fake_find(ident, db=None):
+            k = str(ident).strip().upper()
+            if k in fake_students:
+                return k, dict(fake_students[k])
+            return None, None
+
+        with patch.object(vision_agent, "get_system_lock_info", return_value=selective_lock), \
+             patch.object(vision_agent, "get_user_groups", return_value=fake_groups), \
+             patch.object(vision_agent, "find_student", side_effect=_fake_find), \
+             patch.object(vision_agent, "load_cloud_db", return_value=fake_students), \
+             patch.object(vision_agent, "_firebase_request", return_value={}), \
+             patch.object(vision_agent.OnboardingWizard, "_check_onboarding_auto_update", return_value=None), \
+             patch.object(vision_agent.messagebox, "showwarning") as warn_mock:
+            wiz = vision_agent.OnboardingWizard()
+            try:
+                wiz.withdraw()
+                wiz.update()
+                # Clicking [2] STUDENT LOGIN opens roll prompt directly without popup
+                wiz._safe_student_step(wiz._render_step_student_login)
+                wiz.update()
+                self.assertFalse(warn_mock.called)
+                self.assertEqual(wiz.pw_frame.winfo_manager(), "")
+                self.assertEqual(wiz.btn_login.winfo_manager(), "")
+                self.assertEqual(wiz.btn_confirm_roll.winfo_manager(), "pack")
+
+                # Locked roll keeps password hidden
+                wiz.log_roll.delete(0, "end")
+                wiz.log_roll.insert(0, "26B11DS438")
+                ok_locked = wiz._confirm_login_roll()
+                wiz.update()
+                self.assertFalse(ok_locked)
+                self.assertEqual(wiz.pw_frame.winfo_manager(), "")
+                self.assertEqual(wiz.btn_login.winfo_manager(), "")
+                self.assertFalse(warn_mock.called)
+
+                # Unblocked roll confirms and unlocks password entry
+                wiz.log_roll.delete(0, "end")
+                wiz.log_roll.insert(0, "26b11ds529")
+                ok_open = wiz._confirm_login_roll()
+                wiz.update()
+                self.assertTrue(ok_open)
+                self.assertEqual(wiz.pw_frame.winfo_manager(), "pack")
+                self.assertEqual(wiz.btn_login.winfo_manager(), "pack")
+                self.assertEqual(wiz.btn_confirm_roll.winfo_manager(), "")
+                self.assertEqual(wiz.log_roll.get(), "26B11DS529")
+
+                # Enter password & log in cleanly
+                wiz.log_pw.insert(0, "secret")
+                with patch.object(wiz, "_render_step_welcome") as welcome_mock:
+                    wiz._verify_student_login()
+                    self.assertTrue(welcome_mock.called)
+                    self.assertEqual(wiz.user_data.get("roll"), "26B11DS529")
+            finally:
+                try:
+                    if wiz.winfo_exists():
+                        wiz.destroy()
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":

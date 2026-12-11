@@ -1622,7 +1622,7 @@ class HackerEntry(ctk.CTkEntry):
                          font=FM, height=38, corner_radius=0, border_width=2, **kwargs)
 
 # ── CLOUD AUTO-UPDATER ENGINE ────────────────────────────────────────────────
-APP_VERSION = "v4.3"
+APP_VERSION = "v4.4"
 GITHUB_REPO_URL = "https://github.com/chittlusai/adgent-alpha-paryath-.git"
 GITHUB_RAW_URL = "https://raw.githubusercontent.com/chittlusai/adgent-alpha-paryath-/main/vision_agent.py"
 GITHUB_BINARY_URL = "https://raw.githubusercontent.com/chittlusai/adgent-alpha-paryath-/main/dist/AgentPrayath.exe"
@@ -5221,10 +5221,40 @@ class OnboardingWizard(ctk.CTk):
 
         self._build_shell()
         self._render_step_identity()
+        self.after(600, self._check_onboarding_auto_update)
         self.lift()
         self.attributes('-topmost', True)
         self.after(200, lambda: self.attributes('-topmost', False))
         self.focus_force()
+
+    def _check_onboarding_auto_update(self):
+        """Silently check cloud release on login screen and auto-open updater if a newer version is targeted."""
+        if getattr(self, "_onboarding_upd_started", False):
+            return
+        self._onboarding_upd_started = True
+
+        def _worker():
+            try:
+                info = get_system_update_info()
+                bc = _firebase_request("/system_broadcast")
+                latest_v = info.get("latest_version", APP_VERSION) if isinstance(info, dict) else APP_VERSION
+                if isinstance(bc, dict) and bc.get("version"):
+                    target_aud = str(bc.get("target_audience", "ALL USERS")).upper()
+                    curr_role = str(getattr(self, "session", {}).get("role", "")).lower()
+                    if "ADMIN" not in target_aud or curr_role == "admin":
+                        latest_v = bc.get("version", latest_v)
+                if is_version_newer(latest_v, APP_VERSION):
+                    def _open():
+                        try:
+                            if self.winfo_exists() and not self._stop_anim.is_set():
+                                self._open_update_modal()
+                        except Exception:
+                            pass
+                    self.after(0, _open)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def destroy(self):
         try:
@@ -5292,15 +5322,7 @@ class OnboardingWizard(ctk.CTk):
         return False
 
     def _safe_student_step(self, step_fn):
-        lock_info = get_system_lock_info()
-        if lock_info.get("enabled") and not has_system_lock_exceptions(lock_info):
-            notice = self._build_lock_notice(lock_info)
-            messagebox.showwarning(
-                "SYSTEM UPGRADE IN PROGRESS",
-                f"⚙️ FEATURE EXPANSION ACTIVE ⚙️\n\n{notice}\n\n"
-                "Student login and new account creation will resume once feature deployment completes."
-            )
-            return
+        # Always allow entering Roll Number / verification step first; lock is enforced per roll number.
         step_fn()
 
     def _render_step_identity(self):
@@ -5311,7 +5333,7 @@ class OnboardingWizard(ctk.CTk):
             l_banner.pack(fill="x", padx=40, pady=(5, 8))
             if has_system_lock_exceptions(lock_info):
                 ctk.CTkLabel(l_banner, text="⚙️ SELECTIVE ACCESS UPDATE ACTIVE", font=FB, text_color=NEON_GREEN).pack(pady=(6, 2))
-                ctk.CTkLabel(l_banner, text="Authorized Smart Interviews logins are enabled; general campus logins remain paused.", font=FS, text_color=MUTED).pack(pady=(0, 6))
+                ctk.CTkLabel(l_banner, text="Enter your Roll Number in Student Login to verify access and unlock password entry.", font=FS, text_color=MUTED).pack(pady=(0, 6))
             else:
                 ctk.CTkLabel(l_banner, text="⚙️ SYSTEM UPGRADE & FEATURE EXPANSION ACTIVE", font=FB, text_color=NEON_GREEN).pack(pady=(6, 2))
                 ctk.CTkLabel(l_banner, text="Core assessment engines are currently undergoing maintenance updates.", font=FS, text_color=MUTED).pack(pady=(0, 6))
@@ -5541,52 +5563,101 @@ class OnboardingWizard(ctk.CTk):
         self._clear()
         ctk.CTkLabel(self.content, text="STUDENT PORTAL LOGIN", font=FH1, text_color=NEON_GREEN).pack(pady=(20,10))
 
+        lock_info = get_system_lock_info()
+        self._login_lock_active = bool(lock_info.get("enabled", False))
+        self._confirmed_login_roll = None
+        self._confirmed_login_data = None
+
         card = HackerCard(self.content); card.pack(fill="x", padx=20, pady=15)
         self.card = card
+
+        if self._login_lock_active:
+            self.login_lock_banner = ctk.CTkLabel(
+                card,
+                text="🔒 STEP 1: CONFIRM ROLL NUMBER TO UNLOCK STUDENT LOGIN",
+                font=FB,
+                text_color=WARNING,
+                anchor="w",
+            )
+            self.login_lock_banner.pack(fill="x", padx=20, pady=(10, 4))
+        else:
+            self.login_lock_banner = None
+
         ctk.CTkLabel(card, text="ROLL NUMBER OR REGISTERED MOBILE NUMBER:", font=FB, text_color=MUTED, anchor="w").pack(fill="x", padx=20, pady=(10,0))
 
-        self.log_roll_var = ctk.StringVar()
-        self.log_roll = HackerEntry(card, placeholder="e.g. 26B11AI024, AUS26-1040, or 10-digit Phone")
-        self.log_roll.configure(textvariable=self.log_roll_var)
-        self.log_roll.pack(fill="x", padx=20, pady=(5,10))
-        self.log_roll.bind("<Return>", lambda e: self.log_pw.focus_set() if not self.log_pw.get() else self._verify_student_login())
+        roll_row = ctk.CTkFrame(card, fg_color="transparent")
+        roll_row.pack(fill="x", padx=20, pady=(5,10))
 
-        ctk.CTkLabel(card, text="PASSWORD (or enter new password on first login):", font=FB, text_color=MUTED, anchor="w").pack(fill="x", padx=20, pady=(5,0))
-        self.log_pw = HackerEntry(card, show="*"); self.log_pw.pack(fill="x", padx=20, pady=(5,10))
+        self.log_roll_var = ctk.StringVar()
+        self.log_roll = HackerEntry(roll_row, placeholder="e.g. 26B11DS529, 26B11AI024, or 10-digit Phone")
+        self.log_roll.configure(textvariable=self.log_roll_var)
+        self.log_roll.pack(side="left", fill="x", expand=True)
+
+        self.btn_change_roll = HackerButton(roll_row, "CHANGE", self._reset_login_roll_step, width=85, height=38, color=SURFACE, text_col=MUTED)
+
+        self.pw_frame = ctk.CTkFrame(card, fg_color="transparent")
+        ctk.CTkLabel(self.pw_frame, text="PASSWORD (or enter new password on first login):", font=FB, text_color=MUTED, anchor="w").pack(fill="x", pady=(4,0))
+        self.log_pw = HackerEntry(self.pw_frame, show="*")
+        self.log_pw.pack(fill="x", pady=(5,6))
         self.log_pw.bind("<Return>", lambda e: self._verify_student_login())
 
-        self.log_err = ctk.CTkLabel(card, text="", font=FS, text_color=DANGER); self.log_err.pack(pady=(0,5))
+        self.log_err = ctk.CTkLabel(card, text="", font=FS, text_color=DANGER, justify="left", wraplength=500, anchor="w")
+        self.log_err.pack(fill="x", padx=20, pady=(4,8))
 
         r = self._nav()
 
         self.btn_forgot = HackerButton(r, "FORGOT PASSWORD", self._show_forgot_password, color=DANGER, hover="#cc0000", text_col="#ffffff")
+        self.btn_confirm_roll = HackerButton(r, "CONFIRM ROLL NUMBER", self._confirm_login_roll)
         self.btn_login = HackerButton(r, "LOGIN", self._verify_student_login)
-        self.btn_login.pack(side="right")
         HackerButton(r, "BACK", self._render_step_identity, color=SURFACE, text_col=MUTED).pack(side="left")
 
-    def _verify_student_login(self):
+        if self._login_lock_active:
+            self.log_roll.bind("<Return>", lambda e: self._confirm_login_roll())
+            self.btn_confirm_roll.pack(side="right")
+            self.log_err.configure(text="[*] Enter your Roll Number and click CONFIRM ROLL NUMBER to unlock password entry.", text_color=MUTED)
+        else:
+            self.pw_frame.pack(fill="x", padx=20, pady=(2,6), before=self.log_err)
+            self.log_roll.bind("<Return>", lambda e: self.log_pw.focus_set() if not self.log_pw.get() else self._verify_student_login())
+            self.btn_login.pack(side="right")
+
+        self.log_roll.focus_set()
+
+    def _reset_login_roll_step(self):
+        self._confirmed_login_roll = None
+        self._confirmed_login_data = None
+        self.log_roll.configure(state="normal")
+        self.btn_change_roll.pack_forget()
+        self.log_pw.delete(0, "end")
+        self.pw_frame.pack_forget()
+        self.btn_login.pack_forget()
+        self.btn_forgot.pack_forget()
+        if self._login_lock_active and not self.btn_confirm_roll.winfo_manager():
+            self.btn_confirm_roll.pack(side="right")
+        if self.login_lock_banner:
+            self.login_lock_banner.configure(text="🔒 STEP 1: CONFIRM ROLL NUMBER TO UNLOCK STUDENT LOGIN", text_color=WARNING)
+        self.log_err.configure(text="[*] Enter your Roll Number and click CONFIRM ROLL NUMBER.", text_color=MUTED)
+        self.log_roll.focus_set()
+
+    def _confirm_login_roll(self):
         entered_id = self.log_roll.get().strip()
-        pw = self.log_pw.get()
         if not entered_id:
             self.log_err.configure(text="Please enter your Roll Number or Registered Phone Number.", text_color=DANGER)
-            return
+            return False
 
-        self.log_err.configure(text="[>>>] VERIFYING WITH CAMPUS DATABASE...", text_color=NEON_GREEN)
+        self.log_err.configure(text="[>>>] CONFIRMING ROLL NUMBER WITH CAMPUS DATABASE...", text_color=NEON_GREEN)
         self.update_idletasks()
 
         canonical_roll, data = find_student(entered_id, self.cloud_db)
-
         if not data:
             self.log_err.configure(
                 text=f"[-] '{entered_id}' not found in campus database.\nIf you are a new student, please click CREATE NEW ACCOUNT.",
                 text_color=DANGER
             )
             self.btn_forgot.pack_forget()
-            return
+            return False
 
         roll = canonical_roll or data.get("permanent_roll") or data.get("temp_roll") or entered_id.upper()
 
-        # Check if user entered a Temp Roll that was already migrated to a Permanent Roll
         if data.get("migrated_to"):
             perm_roll = data["migrated_to"]
             _, perm_data = find_student(perm_roll, self.cloud_db)
@@ -5594,14 +5665,97 @@ class OnboardingWizard(ctk.CTk):
                 data = perm_data
                 roll = perm_roll
 
-        # Check if user entered an unmigrated Temp Roll in Student Login
         if data.get("is_temp") and not data.get("migrated_to"):
-            # Seamlessly switch to temp roll activation with data ready!
             self._render_step_temp_roll_login()
             self.temp_roll_entry.delete(0, "end")
             self.temp_roll_entry.insert(0, roll)
             self._verify_temp_roll()
+            return False
+
+        lock_info = get_system_lock_info()
+        if lock_info.get("enabled") and not is_system_lock_exempt(roll, "student", lock_info):
+            self._confirmed_login_roll = None
+            self._confirmed_login_data = None
+            self.pw_frame.pack_forget()
+            self.btn_login.pack_forget()
+            if self.login_lock_banner:
+                self.login_lock_banner.configure(text=f"🔒 ACCESS RESTRICTED FOR '{roll}'", text_color=DANGER)
+            self.log_err.configure(
+                text=f"🔒 LOGIN LOCKED FOR '{roll}': Campus maintenance lock is active and this roll number is not in the unblocked list.",
+                text_color=DANGER
+            )
+            return False
+
+        # Confirmed and unblocked — unlock password entry!
+        self._confirmed_login_roll = roll
+        self._confirmed_login_data = data
+        self.log_roll.configure(state="normal")
+        self.log_roll.delete(0, "end")
+        self.log_roll.insert(0, roll)
+        self.log_roll.configure(state="disabled")
+        if not self.btn_change_roll.winfo_manager():
+            self.btn_change_roll.pack(side="right", padx=(8, 0))
+
+        self.btn_confirm_roll.pack_forget()
+        if not self.pw_frame.winfo_manager():
+            self.pw_frame.pack(fill="x", padx=20, pady=(2,6), before=self.log_err)
+        if not self.btn_login.winfo_manager():
+            self.btn_login.pack(side="right")
+
+        student_name = data.get("name", "Student")
+        if self.login_lock_banner:
+            self.login_lock_banner.configure(text=f"🔓 UNLOCKED FOR {roll} ({student_name})", text_color=NEON_GREEN)
+        self.log_err.configure(
+            text=f"[+] ROLL CONFIRMED: {student_name} ({roll}) — Student login unlocked! Enter your password above.",
+            text_color=NEON_GREEN
+        )
+        self.log_pw.focus_set()
+        return True
+
+    def _verify_student_login(self):
+        if getattr(self, "_login_lock_active", False) and not getattr(self, "_confirmed_login_roll", None):
+            self._confirm_login_roll()
             return
+
+        if getattr(self, "_confirmed_login_roll", None) and isinstance(getattr(self, "_confirmed_login_data", None), dict):
+            roll = self._confirmed_login_roll
+            data = self._confirmed_login_data
+            pw = self.log_pw.get()
+        else:
+            entered_id = self.log_roll.get().strip()
+            pw = self.log_pw.get()
+            if not entered_id:
+                self.log_err.configure(text="Please enter your Roll Number or Registered Phone Number.", text_color=DANGER)
+                return
+
+            self.log_err.configure(text="[>>>] VERIFYING WITH CAMPUS DATABASE...", text_color=NEON_GREEN)
+            self.update_idletasks()
+
+            canonical_roll, data = find_student(entered_id, self.cloud_db)
+
+            if not data:
+                self.log_err.configure(
+                    text=f"[-] '{entered_id}' not found in campus database.\nIf you are a new student, please click CREATE NEW ACCOUNT.",
+                    text_color=DANGER
+                )
+                self.btn_forgot.pack_forget()
+                return
+
+            roll = canonical_roll or data.get("permanent_roll") or data.get("temp_roll") or entered_id.upper()
+
+            if data.get("migrated_to"):
+                perm_roll = data["migrated_to"]
+                _, perm_data = find_student(perm_roll, self.cloud_db)
+                if perm_data:
+                    data = perm_data
+                    roll = perm_roll
+
+            if data.get("is_temp") and not data.get("migrated_to"):
+                self._render_step_temp_roll_login()
+                self.temp_roll_entry.delete(0, "end")
+                self.temp_roll_entry.insert(0, roll)
+                self._verify_temp_roll()
+                return
 
         if self._abort_if_roll_locked(roll):
             self.log_err.configure(text=f"[-] Roll '{roll}' is currently paused during campus maintenance.", text_color=DANGER)
